@@ -507,19 +507,31 @@ public final class CastMenuLounge {
 
     private static void addScreen(CastDeviceFinder.CastDevice castDevice) {
         try {
-            String address = castDevice.host().getHostAddress();
-            if (address == null || screenManager == null) {
+            ScreenManagerInterface manager = screenManager;
+            if (manager == null) {
                 return;
             }
-            String id = address.replace('.', '-').replace(':', '-');
+            String endpoint = castDevice.endpointKey();
+            String id = CastDiscoveryIdentity.routeKey(castDevice.advertisedId(), endpoint, key -> {
+                CastDeviceFinder.CastDevice existing = devicesById.get(DEVICE_ID_PREFIX + key);
+                return existing == null ? null : existing.endpointKey();
+            });
             String deviceId = DEVICE_ID_PREFIX + id;
             seenIds.add(deviceId);
-            if (devicesById.put(deviceId, castDevice) != null) {
+            CastDeviceFinder.CastDevice previous = devicesById.put(deviceId, castDevice);
+            if (screensById.containsKey(deviceId)) {
                 return;
             }
-            Logger.printDebug(() -> "Adding screen: " + castDevice.name());
-            screensById.put(deviceId, screenManager.patch_addScreen(castDevice.name() + SCREEN_NAME_SUFFIX,
-                    SCREEN_ID_PREFIX + id, deviceId));
+            try {
+                Object screen = manager.patch_addScreen(castDevice.name() + SCREEN_NAME_SUFFIX,
+                        SCREEN_ID_PREFIX + id, deviceId);
+                if (screen == null) throw new IllegalStateException("Cast screen was not created");
+                screensById.put(deviceId, screen);
+            } catch (Exception ex) {
+                if (previous == null) devicesById.remove(deviceId, castDevice);
+                else devicesById.replace(deviceId, castDevice, previous);
+                throw ex;
+            }
         } catch (Exception ex) {
             Logger.printException(() -> "addScreen failure", ex);
         }
@@ -632,7 +644,13 @@ public final class CastMenuLounge {
                 }
                 case "STOP_VIDEO", "STOP" -> {
                     Context context = Utils.getContext();
-                    Utils.runOnMainThread(() -> CastAdFreeService.stop(context));
+                    CloudChannelInterface expected = channel;
+                    String expectedCpn = cpn;
+                    Utils.runOnMainThread(() -> {
+                        if (channel == expected && expected != null && expectedCpn.equals(cpn)) {
+                            CastAdFreeService.stop(context);
+                        }
+                    });
                 }
                 case "SET_SUBTITLES_TRACK" -> {
                     // Without a track, the app turned captions off.
@@ -650,7 +668,13 @@ public final class CastMenuLounge {
 
     private static void startCast(CastDeviceFinder.CastDevice castDevice, String id, double start) {
         Context context = Utils.getContext();
-        Utils.runOnMainThread(() -> CastAdFreeService.start(context, castDevice, id, start));
+        CloudChannelInterface expected = channel;
+        String expectedCpn = cpn;
+        Utils.runOnMainThread(() -> {
+            if (channel == expected && expected != null && expectedCpn.equals(cpn) && id.equals(videoId)) {
+                CastAdFreeService.start(context, castDevice, id, start);
+            }
+        });
     }
 
     private static JSONObject nowPlaying(double time, int state) throws JSONException {

@@ -237,7 +237,7 @@ public final class CastAdFreeService extends Service {
     }
 
     private void runCast(Video first, InetAddress host, int port) {
-        try {
+        try (CastMediaCache cache = CastMediaCache.create(new File(getCacheDir(), CAST_FOLDER))) {
             @Nullable CastConnection castConnection = null;
             @Nullable CastStreamServer streamServer = null;
             @Nullable Video video = first;
@@ -271,7 +271,7 @@ public final class CastAdFreeService extends Service {
 
                 // Each video has its own urls, so the receiver does not reuse what it has of the previous one.
                 @Nullable CastConnection.Listener listener = loadVideo(castConnection, streamServer, streams,
-                        video, "video" + load + "/");
+                        video, "video" + load + "/", cache.folder());
                 if (listener == null) {
                     // A video asked for during the load replaces the video that was loading.
                     @Nullable Video next = castConnection.isClosed() ? null : takeNext(castConnection);
@@ -459,7 +459,7 @@ public final class CastAdFreeService extends Service {
      */
     @Nullable
     private CastConnection.Listener loadVideo(CastConnection castConnection, CastStreamServer streamServer,
-                                              CastStreams streams, Video video, String pathPrefix)
+                                              CastStreams streams, Video video, String pathPrefix, File cacheFolder)
             throws IOException, JSONException {
         final int maxHeight = Settings.CAST_AD_FREE_QUALITY.get().maxHeight;
         streamServer.clear();
@@ -529,8 +529,11 @@ public final class CastAdFreeService extends Service {
                 File file;
                 try {
                     file = CastMediaFile.create(streams, videoStream, audio,
-                            new File(getCacheDir(), CAST_FOLDER), this::showProgress,
-                            () -> nextVideo.get() != null);
+                            cacheFolder, fraction -> {
+                                synchronized (lifecycleLock) {
+                                    if (ownsWorker() && mediaSession == session) showProgress(fraction);
+                                }
+                            }, () -> !ownsWorker() || nextVideo.get() != null);
                 } catch (CastMediaFile.CancelledException ex) {
                     return null;
                 }
@@ -737,8 +740,8 @@ public final class CastAdFreeService extends Service {
         paused = false;
         lastProgress = -1;
 
-        File folder = new File(getCacheDir(), CAST_FOLDER);
-        Utils.runOnBackgroundThread(() -> CastMediaFile.deleteFiles(folder));
+        // The worker exclusively owns and cleans its cache; a previous worker must never
+        // delete files being prepared or served by a replacement session.
     }
 
     @Override

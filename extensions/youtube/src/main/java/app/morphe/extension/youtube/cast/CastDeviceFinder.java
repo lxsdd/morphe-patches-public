@@ -33,7 +33,14 @@ import app.morphe.extension.shared.Utils;
  */
 final class CastDeviceFinder {
 
-    record CastDevice(String name, InetAddress host, int port) {
+    record CastDevice(String name, InetAddress host, int port, String advertisedId) {
+        CastDevice(String name, InetAddress host, int port) {
+            this(name, host, port, "");
+        }
+
+        String endpointKey() {
+            return CastDiscoveryIdentity.endpointKey(host, port);
+        }
         @Override
         public String toString() {
             return name;
@@ -45,6 +52,7 @@ final class CastDeviceFinder {
      * TXT record key of the name the user gave the device.
      */
     private static final String FRIENDLY_NAME_KEY = "fn";
+    private static final String DEVICE_ID_KEY = "id";
     /**
      * TXT record key of the capabilities of the device, a bit mask in decimal.
      */
@@ -129,8 +137,10 @@ final class CastDeviceFinder {
         @Override
         public void onServiceFound(NsdServiceInfo service) {
             Utils.runOnMainThread(() -> {
-                pending.add(service);
-                resolveNext();
+                if (!stopped) {
+                    pending.add(service);
+                    resolveNext();
+                }
             });
         }
 
@@ -319,8 +329,12 @@ final class CastDeviceFinder {
      */
     private void onResolved(NsdServiceInfo service, @Nullable InetAddress host) {
         resolving = false;
-        if (!stopped && host != null && (includeAudio || hasVideoOutput(service))) {
-            onFound.accept(new CastDevice(getName(service), host, service.getPort()));
+        if (!stopped && host != null && service.getPort() > 0 && service.getPort() <= 65535
+                && (includeAudio || hasVideoOutput(service))) {
+            byte[] id = service.getAttributes().get(DEVICE_ID_KEY);
+            String advertisedId = CastDiscoveryIdentity.normalize(id == null ? null
+                    : new String(id, StandardCharsets.UTF_8));
+            onFound.accept(new CastDevice(getName(service), host, service.getPort(), advertisedId));
         }
         resolveNext();
     }
