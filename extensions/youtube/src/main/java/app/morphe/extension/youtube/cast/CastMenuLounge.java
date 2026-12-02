@@ -212,6 +212,7 @@ public final class CastMenuLounge {
      * of a playback until the nonce changes.
      */
     private static volatile String cpn = "";
+    private static volatile CastPlaybackSnapshot lastPlayback;
 
     // region Injection points
 
@@ -415,10 +416,9 @@ public final class CastMenuLounge {
     /**
      * Called by the cast service with each media status of the receiver.
      */
-    static void onMediaStatus(JSONObject status, String expectedVideo, BooleanSupplier current) {
+    static void onMediaStatus(JSONObject status, String expectedVideo, String expectedCpn, BooleanSupplier current) {
         CloudChannelInterface expected = channel;
-        String expectedCpn = cpn;
-        if (expected == null || !expectedVideo.equals(videoId)) {
+        if (expected == null || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)) {
             return;
         }
         executor.execute(() -> {
@@ -432,17 +432,22 @@ public final class CastMenuLounge {
                 if (playerState.equals("IDLE") && !status.optString("idleReason").equals("FINISHED")) {
                     return;
                 }
-                final double currentTime = status.optDouble("currentTime");
+                final double reportedTime = status.optDouble("currentTime");
                 final int state = switch (playerState) {
                     case "PLAYING" -> STATE_PLAYING;
                     case "PAUSED" -> STATE_PAUSED;
                     case "IDLE" -> STATE_ENDED;
                     default -> STATE_BUFFERING;
                 };
+                CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.update(lastPlayback, expectedCpn,
+                        reportedTime, startSeconds, state);
+                lastPlayback = snapshot;
+                final double currentTime = snapshot.seconds();
                 JSONObject media = status.optJSONObject("media");
-                if (media != null && media.has("duration") && media.optDouble("duration") != durationSeconds) {
+                double duration = media == null ? Double.NaN : media.optDouble("duration");
+                if (Double.isFinite(duration) && duration >= 0 && duration != durationSeconds) {
                     // The app takes the duration of a new video from its now playing message.
-                    durationSeconds = media.optDouble("duration");
+                    durationSeconds = duration;
                     sendToApp(expected, "NOW_PLAYING", nowPlaying(currentTime, state));
                 }
                 if (channel == expected && expectedVideo.equals(videoId) && expectedCpn.equals(cpn)
@@ -542,6 +547,7 @@ public final class CastMenuLounge {
      */
     private static void readConnectParams(CloudChannelInterface cloudChannel) throws JSONException {
         videoId = "";
+        lastPlayback = null;
         startSeconds = 0;
         durationSeconds = 0;
         @Nullable Map<String, String> params = cloudChannel.patch_getConnectParams();
@@ -624,21 +630,25 @@ public final class CastMenuLounge {
                         videoId = id;
                         startSeconds = time;
                         durationSeconds = 0;
+                        lastPlayback = null;
                         cpn = newCpn();
                         startCast(castDevice, id, time);
                     }
-                    sendToApp("NOW_PLAYING", nowPlaying(time, STATE_BUFFERING));
+                    sendCurrentPlayback();
                 }
-                case "PLAY" -> CastAdFreeService.command(CastConnection::play);
-                case "PAUSE" -> CastAdFreeService.command(CastConnection::pause);
+                case "PLAY" -> CastAdFreeService.command(cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::play);
+                case "PAUSE" -> CastAdFreeService.command(cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::pause);
                 case "SEEK_TO" -> {
                     final double time = parseDouble(params == null ? null : params.get("newTime"));
-                    CastAdFreeService.command(connection -> connection.seek(time));
+                    if (Double.isFinite(time) && time >= 0) {
+                        CastAdFreeService.command(cpn, CastControlQueue.Kind.SEEK, connection -> connection.seek(time));
+                    }
                 }
                 case "SET_VOLUME" -> {
                     String volume = params == null ? null : params.get("volume");
                     final double level = parseDouble(volume) / 100;
-                    CastAdFreeService.command(connection -> connection.setVolume(level));
+                    if (!Double.isFinite(level) || level < 0 || level > 1) return;
+                    CastAdFreeService.command(cpn, CastControlQueue.Kind.VOLUME, connection -> connection.setVolume(level));
                     sendToApp("ON_VOLUME_CHANGED", new JSONObject()
                             .put("volume", volume == null ? "100" : volume).put("muted", "false"));
                 }
@@ -655,10 +665,10 @@ public final class CastMenuLounge {
                 case "SET_SUBTITLES_TRACK" -> {
                     // Without a track, the app turned captions off.
                     @Nullable String vssId = params == null ? null : params.get("vss_id");
-                    CastAdFreeService.setCaptions(vssId == null ? "" : vssId);
+                    CastAdFreeService.setCaptions(cpn, vssId == null ? "" : vssId);
                     sendToApp("ON_SUBTITLES_TRACK_CHANGED", params == null ? new JSONObject() : new JSONObject(params));
                 }
-                case "GET_NOW_PLAYING" -> sendToApp("NOW_PLAYING", nowPlaying(startSeconds, STATE_BUFFERING));
+                case "GET_NOW_PLAYING" -> sendCurrentPlayback();
                 default -> Logger.printDebug(() -> "Not handled: " + name);
             }
         } catch (Exception ex) {
@@ -672,9 +682,14 @@ public final class CastMenuLounge {
         String expectedCpn = cpn;
         Utils.runOnMainThread(() -> {
             if (channel == expected && expected != null && expectedCpn.equals(cpn) && id.equals(videoId)) {
-                CastAdFreeService.start(context, castDevice, id, start);
+                CastAdFreeService.start(context, castDevice, id, start, expectedCpn);
             }
         });
+    }
+
+    private static void sendCurrentPlayback() throws JSONException {
+        CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(lastPlayback, cpn, startSeconds, STATE_BUFFERING);
+        sendToApp("NOW_PLAYING", nowPlaying(snapshot.seconds(), snapshot.state()));
     }
 
     private static JSONObject nowPlaying(double time, int state) throws JSONException {

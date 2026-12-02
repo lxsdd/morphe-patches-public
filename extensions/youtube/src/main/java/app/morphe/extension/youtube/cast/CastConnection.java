@@ -64,6 +64,9 @@ final class CastConnection implements Closeable {
     static final int NO_TRACK = -1;
 
     interface Listener {
+        /** Drain bounded controls on the active reader thread, after handoff verification. */
+        default void beforeRead(CastConnection active) throws IOException, JSONException { }
+
         /**
          * Called on the reader thread with each media status.
          */
@@ -248,6 +251,10 @@ final class CastConnection implements Closeable {
 
     boolean canControl() {
         return !closed && !commandsSuspended;
+    }
+
+    boolean hasControllableMedia() {
+        return canControl() && handoffIdentity().valid();
     }
 
     /**
@@ -503,6 +510,8 @@ final class CastConnection implements Closeable {
                     stopReading = false;
                     return ReadEnd.NEXT;
                 }
+                listener.beforeRead(this);
+                if (stopReading) continue;
                 pingIfDue();
                 @Nullable CastMessage message = read();
                 if (message == null) {
