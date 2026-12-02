@@ -28,6 +28,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -350,7 +351,11 @@ public final class CastMenuLounge {
         try {
             final String name = method.name();
             Logger.printDebug(() -> "App to device: " + name + " " + params);
-            executor.execute(() -> onCommand(name, params));
+            executor.execute(() -> {
+                if (channel == cloudChannel) {
+                    onCommand(name, params);
+                }
+            });
         } catch (Exception ex) {
             Logger.printException(() -> "send failure", ex);
         }
@@ -372,7 +377,9 @@ public final class CastMenuLounge {
             channelDeviceId = "";
             Context context = Utils.getContext();
             if (CastAdFreeService.isRunning()) {
-                Utils.runOnMainThread(() -> CastAdFreeService.stop(context));
+                Utils.runOnMainThread(() -> {
+                    if (channel == null) CastAdFreeService.stop(context);
+                });
             }
         } catch (Exception ex) {
             Logger.printException(() -> "disconnect failure", ex);
@@ -386,9 +393,14 @@ public final class CastMenuLounge {
      * Called by the cast service when the cast ends, such as when it is stopped on the device.
      * The app then ends its session, as when a TV leaves the lounge.
      */
-    static void onCastEnded() {
-        if (channel != null) {
-            executor.execute(() -> sendToApp("SCREEN_DISCONNECTED", new JSONObject()));
+    static void onCastEnded(BooleanSupplier stillEnded) {
+        CloudChannelInterface expected = channel;
+        if (expected != null) {
+            executor.execute(() -> {
+                if (channel == expected && stillEnded.getAsBoolean()) {
+                    sendToApp(expected, "SCREEN_DISCONNECTED", new JSONObject());
+                }
+            });
         }
     }
 
@@ -403,11 +415,17 @@ public final class CastMenuLounge {
     /**
      * Called by the cast service with each media status of the receiver.
      */
-    static void onMediaStatus(JSONObject status) {
-        if (channel == null) {
+    static void onMediaStatus(JSONObject status, String expectedVideo, BooleanSupplier current) {
+        CloudChannelInterface expected = channel;
+        String expectedCpn = cpn;
+        if (expected == null || !expectedVideo.equals(videoId)) {
             return;
         }
         executor.execute(() -> {
+            if (channel != expected || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)
+                    || !current.getAsBoolean()) {
+                return;
+            }
             try {
                 final String playerState = status.optString("playerState");
                 // A video that is replaced by the next one also becomes idle, but it did not end.
@@ -425,9 +443,12 @@ public final class CastMenuLounge {
                 if (media != null && media.has("duration") && media.optDouble("duration") != durationSeconds) {
                     // The app takes the duration of a new video from its now playing message.
                     durationSeconds = media.optDouble("duration");
-                    sendToApp("NOW_PLAYING", nowPlaying(currentTime, state));
+                    sendToApp(expected, "NOW_PLAYING", nowPlaying(currentTime, state));
                 }
-                sendToApp("ON_STATE_CHANGED", stateParams(currentTime, state));
+                if (channel == expected && expectedVideo.equals(videoId) && expectedCpn.equals(cpn)
+                        && current.getAsBoolean()) {
+                    sendToApp(expected, "ON_STATE_CHANGED", stateParams(currentTime, state));
+                }
             } catch (JSONException ex) {
                 Logger.printException(() -> "onMediaStatus failure", ex);
             }
@@ -648,8 +669,11 @@ public final class CastMenuLounge {
     }
 
     private static void sendToApp(String method, JSONObject data) {
-        CloudChannelInterface cloudChannel = channel;
-        if (cloudChannel == null) {
+        sendToApp(channel, method, data);
+    }
+
+    private static void sendToApp(@Nullable CloudChannelInterface cloudChannel, String method, JSONObject data) {
+        if (cloudChannel == null || cloudChannel != channel) {
             return;
         }
         try {

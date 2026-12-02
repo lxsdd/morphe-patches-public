@@ -21,8 +21,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SSLContext;
@@ -115,12 +119,23 @@ final class CastConnection implements Closeable {
     private final SSLSocket socket;
     private final DataInputStream input;
     private final DataOutputStream output;
+    private final byte[] peerCertificate;
+    private final CastFrameReader frames = new CastFrameReader(MAX_MESSAGE_BYTES);
+    private final Object verificationLock = new Object();
+    @Nullable
+    private ScheduledFuture<?> verificationTimeout;
+    private boolean verificationFinished;
+    private boolean verificationExpired;
+    private long verificationDeadline;
     private final AtomicInteger requestId = new AtomicInteger(1);
 
     @Nullable
-    private String transportId;
+    private volatile String transportId;
     @Nullable
-    private String sessionId;
+    private volatile String sessionId;
+    @Nullable
+    private volatile String activeContentId;
+    private volatile boolean commandsSuspended;
     private volatile int mediaSessionId;
     private volatile double volumeLevel = 1;
     private volatile boolean closed;
@@ -128,28 +143,111 @@ final class CastConnection implements Closeable {
      * If {@link #readUntilClosed} or {@link #loadAndWait} returns, to load another video.
      */
     private volatile boolean stopReading;
-    private long lastPingTime;
-    private long lastMessageTime = System.currentTimeMillis();
+    private long lastPingTime = monotonicMillis() - HEARTBEAT_INTERVAL_MILLISECONDS;
+    private long lastMessageTime = monotonicMillis();
     /**
      * Request id of the last load. Failures of other requests do not end the cast.
      */
     private int activeLoadRequestId = -1;
 
     CastConnection(InetAddress host, int port) throws IOException {
+        this(host, port, CONNECT_TIMEOUT_MILLISECONDS, null, null, 0);
+    }
+
+    /** Recovery accepts only the exact TLS peer already used for this cast (continuity pin). */
+    CastConnection(InetAddress host, int port, int timeoutMilliseconds, @Nullable byte[] expectedPeer,
+                   @Nullable ScheduledExecutorService timeouts, long deadlineNanos) throws IOException {
+        SSLSocket candidate = null;
         try {
-            // Cast devices use a self-signed certificate. Senders authenticate the device
-            // with a separate challenge, which is not needed to play media.
+            // The upstream initial connection uses a self-signed certificate. Reattachment must
+            // not expand that trust to a new peer, even if discovery advertises the same host.
             SSLContext context = SSLContext.getInstance("TLS");
             context.init(null, new TrustManager[]{new TrustAllManager()}, null);
-            socket = (SSLSocket) context.getSocketFactory().createSocket();
-            socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MILLISECONDS);
-            socket.setSoTimeout(READ_TIMEOUT_MILLISECONDS);
-            socket.startHandshake();
-        } catch (GeneralSecurityException ex) {
-            throw new IOException(ex);
+            candidate = (SSLSocket) context.getSocketFactory().createSocket();
+            if (timeouts != null) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new IOException("Cast verification deadline elapsed");
+                }
+                verificationDeadline = deadlineNanos;
+                SSLSocket closing = candidate;
+                verificationTimeout = timeouts.schedule(() -> expireVerification(closing),
+                        remaining, TimeUnit.NANOSECONDS);
+            }
+            candidate.connect(new InetSocketAddress(host, port), timeoutMilliseconds);
+            candidate.setSoTimeout(Math.min(timeoutMilliseconds, READ_TIMEOUT_MILLISECONDS));
+            candidate.startHandshake();
+            byte[] certificate = candidate.getSession().getPeerCertificates()[0].getEncoded();
+            if (expectedPeer != null && !MessageDigest.isEqual(expectedPeer, certificate)) {
+                throw new IOException("Cast handoff peer changed");
+            }
+            socket = candidate;
+            input = new DataInputStream(socket.getInputStream());
+            output = new DataOutputStream(socket.getOutputStream());
+            peerCertificate = certificate;
+        } catch (IOException | GeneralSecurityException | RuntimeException ex) {
+            cancelVerification();
+            if (candidate != null) {
+                try {
+                    candidate.close();
+                } catch (IOException ignored) { }
+            }
+            throw new IOException("Could not establish Cast connection", ex);
         }
-        input = new DataInputStream(socket.getInputStream());
-        output = new DataOutputStream(socket.getOutputStream());
+    }
+
+    private void expireVerification(SSLSocket candidate) {
+        synchronized (verificationLock) {
+            if (verificationFinished) {
+                return;
+            }
+            verificationExpired = true;
+        }
+        try {
+            candidate.close();
+        } catch (IOException ignored) { }
+    }
+
+    /** The timeout and the service's ownership CAS must both permit publication. */
+    boolean claimVerification() {
+        synchronized (verificationLock) {
+            if (verificationTimeout == null || verificationFinished || verificationExpired || closed
+                    || socket.isClosed() || verificationDeadline - System.nanoTime() <= 0) {
+                return false;
+            }
+            verificationFinished = true;
+            verificationTimeout.cancel(false);
+            return true;
+        }
+    }
+
+    private void cancelVerification() {
+        synchronized (verificationLock) {
+            verificationFinished = true;
+            if (verificationTimeout != null) {
+                verificationTimeout.cancel(false);
+            }
+        }
+    }
+
+    private static long monotonicMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+    }
+
+    byte[] getPeerCertificate() {
+        return peerCertificate.clone();
+    }
+
+    int getRemotePort() {
+        return socket.getPort();
+    }
+
+    CastHandoff.Identity handoffIdentity() {
+        return new CastHandoff.Identity(sessionId, mediaSessionId, activeContentId);
+    }
+
+    boolean canControl() {
+        return !closed && !commandsSuspended;
     }
 
     /**
@@ -176,14 +274,17 @@ final class CastConnection implements Closeable {
                 .put("appId", DEFAULT_MEDIA_RECEIVER_APP_ID)
                 .put("requestId", requestId.getAndIncrement()));
 
-        final long deadline = System.currentTimeMillis() + LAUNCH_TIMEOUT_MILLISECONDS;
+        final long deadline = monotonicMillis() + LAUNCH_TIMEOUT_MILLISECONDS;
         while (transportId == null) {
-            if (System.currentTimeMillis() > deadline) {
+            if (monotonicMillis() > deadline) {
                 throw new IOException("Default Media Receiver did not start");
             }
             pingIfDue();
             @Nullable CastMessage message = read();
             if (message == null) {
+                continue;
+            }
+            if (!fromReceiver(message)) {
                 continue;
             }
             JSONObject payload = new JSONObject(message.getPayloadUtf8());
@@ -202,9 +303,12 @@ final class CastConnection implements Closeable {
      */
     boolean loadAndWait(String url, String contentType, Media media, Listener listener)
             throws IOException, JSONException {
+        activeContentId = null;
         final int loadRequestId = requestId.getAndIncrement();
         // Media loaded into a running receiver app replaces the media of the previous load.
         final int previousSessionId = mediaSessionId;
+        final String expectedAppSession = sessionId;
+        final String expectedTransport = transportId;
         send(transportId, NAMESPACE_MEDIA, new JSONObject()
                 .put("type", "LOAD")
                 .put("requestId", loadRequestId)
@@ -222,8 +326,8 @@ final class CastConnection implements Closeable {
                 .put("currentTime", media.startSeconds()));
 
         activeLoadRequestId = loadRequestId;
-        final long deadline = System.currentTimeMillis() + LOAD_TIMEOUT_MILLISECONDS;
-        while (System.currentTimeMillis() < deadline) {
+        final long deadline = monotonicMillis() + LOAD_TIMEOUT_MILLISECONDS;
+        while (monotonicMillis() < deadline) {
             if (stopReading) {
                 // Another video is loaded instead.
                 stopReading = false;
@@ -237,6 +341,9 @@ final class CastConnection implements Closeable {
             JSONObject payload = new JSONObject(message.getPayloadUtf8());
             switch (payload.optString("type")) {
                 case "MEDIA_STATUS" -> {
+                    if (!fromApp(message, NAMESPACE_MEDIA)) {
+                        continue;
+                    }
                     JSONArray statuses = payload.optJSONArray("status");
                     if (statuses == null || statuses.length() == 0) {
                         continue;
@@ -245,10 +352,16 @@ final class CastConnection implements Closeable {
                     if (previousSessionId != 0 && status.optInt("mediaSessionId") == previousSessionId) {
                         continue;
                     }
+                    JSONObject loadedMedia = status.optJSONObject("media");
+                    if (loadedMedia != null && loadedMedia.has("contentId")
+                            && !url.equals(loadedMedia.optString("contentId"))) {
+                        continue;
+                    }
                     mediaSessionId = status.optInt("mediaSessionId", mediaSessionId);
                     listener.onMediaStatus(status);
                     String state = status.optString("playerState");
                     if (state.equals("PLAYING") || state.equals("PAUSED")) {
+                        activeContentId = url;
                         return true;
                     }
                     if (state.equals("IDLE") && "ERROR".equals(status.optString("idleReason"))) {
@@ -256,15 +369,20 @@ final class CastConnection implements Closeable {
                     }
                 }
                 case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
-                    if (payload.optInt("requestId") == loadRequestId) {
+                    if (fromApp(message, NAMESPACE_MEDIA) && payload.optInt("requestId") == loadRequestId) {
                         Logger.printInfo(() -> "Receiver did not load the media: " + payload);
                         return false;
                     }
                 }
                 case "RECEIVER_STATUS" -> {
-                    if (!readApp(payload)) {
-                        throw new IOException("Receiver app closed");
+                    if (!fromReceiver(message)) {
+                        continue;
                     }
+                    JSONObject app = matchingApp(payload, expectedAppSession);
+                    if (app == null || !app.optString("transportId").equals(expectedTransport)) {
+                        throw new IOException("Receiver app changed during load");
+                    }
+                    readVolume(payload);
                 }
             }
         }
@@ -279,7 +397,7 @@ final class CastConnection implements Closeable {
         if (transportId == null || mediaSessionId == 0) {
             return;
         }
-        send(transportId, NAMESPACE_MEDIA, new JSONObject()
+        sendControl(transportId, NAMESPACE_MEDIA, new JSONObject()
                 .put("type", "EDIT_TRACKS_INFO")
                 .put("mediaSessionId", mediaSessionId)
                 .put("requestId", requestId.getAndIncrement())
@@ -316,6 +434,10 @@ final class CastConnection implements Closeable {
         stopReading = true;
     }
 
+    void clearStopReading() {
+        stopReading = false;
+    }
+
     boolean isClosed() {
         return closed;
     }
@@ -336,7 +458,7 @@ final class CastConnection implements Closeable {
      * Sets the volume of the device, from 0 to 1.
      */
     void setVolume(double level) throws IOException, JSONException {
-        send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
+        sendControl(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
                 .put("type", "SET_VOLUME")
                 .put("volume", new JSONObject().put("level", level))
                 .put("requestId", requestId.getAndIncrement()));
@@ -349,22 +471,37 @@ final class CastConnection implements Closeable {
         if (sessionId == null) {
             return;
         }
-        send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
+        sendControl(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
                 .put("type", "STOP")
                 .put("sessionId", sessionId)
                 .put("requestId", requestId.getAndIncrement()));
     }
 
+    enum ReadEnd { NEXT, HANDOFF, TERMINAL }
+
     /**
-     * Reads messages until the receiver app or the connection closes, or until {@link #stopReading}.
-     * Blocks the calling thread.
+     * Active playback can lose its transport without losing its media session. Only the worker
+     * may verify a new endpoint; no close notification is emitted during verification.
      */
-    void readUntilClosed(Listener listener) {
+    ReadEnd readUntilClosed(Listener listener) {
+        ReadEnd result = readActive(listener);
+        if (result != ReadEnd.HANDOFF) {
+            listener.onClosed();
+        }
+        return result;
+    }
+
+    private ReadEnd handoffOrEnd() {
+        commandsSuspended = true;
+        return !closed && handoffIdentity().valid() ? ReadEnd.HANDOFF : ReadEnd.TERMINAL;
+    }
+
+    private ReadEnd readActive(Listener listener) {
         try {
-            while (!closed) {
+            while (!closed && !Thread.currentThread().isInterrupted()) {
                 if (stopReading) {
                     stopReading = false;
-                    return;
+                    return ReadEnd.NEXT;
                 }
                 pingIfDue();
                 @Nullable CastMessage message = read();
@@ -372,46 +509,224 @@ final class CastConnection implements Closeable {
                     continue;
                 }
                 JSONObject payload = new JSONObject(message.getPayloadUtf8());
-                String type = payload.optString("type");
-                switch (type) {
+                switch (payload.optString("type")) {
                     case "MEDIA_STATUS" -> {
+                        if (!fromApp(message, NAMESPACE_MEDIA)) {
+                            continue;
+                        }
                         JSONArray statuses = payload.optJSONArray("status");
-                        if (statuses != null && statuses.length() > 0) {
-                            JSONObject status = statuses.getJSONObject(0);
-                            mediaSessionId = status.optInt("mediaSessionId", mediaSessionId);
-                            listener.onMediaStatus(status);
+                        if (statuses != null) {
+                            for (int i = 0; i < statuses.length(); i++) {
+                                JSONObject status = statuses.getJSONObject(i);
+                                if (status.optInt("mediaSessionId", -1) != mediaSessionId) {
+                                    continue;
+                                }
+                                JSONObject media = status.optJSONObject("media");
+                                if (activeContentId != null && media != null && media.has("contentId")
+                                        && !media.optString("contentId").equals(activeContentId)) {
+                                    commandsSuspended = true;
+                                    return ReadEnd.TERMINAL;
+                                }
+                                if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
+                                    activeContentId = null; // Confirmed terminal media must not be reattached.
+                                }
+                                listener.onMediaStatus(status);
+                                break;
+                            }
                         }
                     }
                     case "RECEIVER_STATUS" -> {
-                        // Another sender or the remote of the device can close the receiver app.
-                        if (!readApp(payload)) {
-                            return;
-                        }
-                    }
-                    case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
-                        // A failed command, such as a seek, or a late answer to an earlier load, does not end the cast.
-                        if (payload.optInt("requestId", -1) != activeLoadRequestId) {
-                            Logger.printInfo(() -> "Receiver did not do a command: " + payload);
+                        if (!fromReceiver(message)) {
                             continue;
                         }
-                        Logger.printInfo(() -> "Receiver did not play the media: " + payload);
-                        listener.onLoadFailed();
-                        return;
+                        JSONObject app = matchingApp(payload, sessionId);
+                        if (app == null || !app.optString("transportId").equals(transportId)) {
+                            return handoffOrEnd();
+                        }
+                        readVolume(payload);
+                    }
+                    case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
+                        if (fromApp(message, NAMESPACE_MEDIA) && activeLoadRequestId >= 0
+                                && payload.optInt("requestId", -1) == activeLoadRequestId) {
+                            listener.onLoadFailed();
+                            return ReadEnd.TERMINAL;
+                        }
                     }
                     case "CLOSE" -> {
-                        if (message.getSourceId().equals(transportId)) {
-                            return;
+                        if (fromApp(message, NAMESPACE_CONNECTION)) {
+                            return handoffOrEnd();
                         }
                     }
                 }
             }
-        } catch (IOException | JSONException ex) {
-            if (!closed) {
-                Logger.printInfo(() -> "Cast connection ended", ex);
+        } catch (IOException ex) {
+            if (!closed && !Thread.currentThread().isInterrupted()) {
+                return handoffOrEnd();
             }
-        } finally {
-            listener.onClosed();
+        } catch (JSONException ex) {
+            Logger.printInfo(() -> "Invalid Cast status", ex);
         }
+        return ReadEnd.TERMINAL;
+    }
+
+    private boolean fromApp(CastMessage message, String namespace) {
+        return namespace.equals(message.getNamespace()) && message.getSourceId().equals(transportId);
+    }
+
+    private static boolean fromReceiver(CastMessage message) {
+        return NAMESPACE_RECEIVER.equals(message.getNamespace()) && RECEIVER_ID.equals(message.getSourceId());
+    }
+
+    @Nullable
+    private static JSONObject matchingApp(JSONObject payload, @Nullable String expectedSession)
+            throws JSONException {
+        if (expectedSession == null || expectedSession.isEmpty()) {
+            return null;
+        }
+        JSONArray apps = payload.getJSONObject("status").optJSONArray("applications");
+        JSONObject matched = null;
+        if (apps != null) {
+            for (int i = 0; i < apps.length(); i++) {
+                JSONObject app = apps.getJSONObject(i);
+                if (DEFAULT_MEDIA_RECEIVER_APP_ID.equals(app.optString("appId"))
+                        && expectedSession.equals(app.optString("sessionId"))
+                        && !app.optString("transportId").isEmpty()) {
+                    if (matched != null) {
+                        return null; // Ambiguous receiver status, never choose by ordering.
+                    }
+                    matched = app;
+                }
+            }
+        }
+        return matched;
+    }
+
+    /** Wire seam for original protocol regressions; the real connection uses the same verifier. */
+    interface HandoffWire {
+        void send(String destination, String namespace, JSONObject payload) throws IOException;
+        @Nullable CastMessage read() throws IOException, JSONException;
+        int nextRequestId();
+        boolean live();
+    }
+
+    record HandoffProof(String transport, double volume, JSONObject status) { }
+
+    /**
+     * Read-only proof of the already playing media. No LAUNCH, LOAD, STOP, seek or control replay.
+     * This connection has not yet been published to the service's command path.
+     */
+    @Nullable
+    JSONObject reattach(CastHandoff.Identity expected, long deadlineNanos)
+            throws IOException, JSONException {
+        HandoffProof proof = verifyExisting(new HandoffWire() {
+            @Override
+            public void send(String destination, String namespace, JSONObject payload) throws IOException {
+                CastConnection.this.send(destination, namespace, payload);
+            }
+
+            @Override
+            public CastMessage read() throws IOException, JSONException {
+                return CastConnection.this.read();
+            }
+
+            @Override
+            public int nextRequestId() {
+                return requestId.getAndIncrement();
+            }
+
+            @Override
+            public boolean live() {
+                return beforeDeadline(deadlineNanos);
+            }
+        }, expected);
+        if (proof == null || !beforeDeadline(deadlineNanos)) {
+            return null;
+        }
+        transportId = proof.transport();
+        sessionId = expected.appSessionId();
+        mediaSessionId = expected.mediaSessionId();
+        activeContentId = expected.contentId();
+        volumeLevel = proof.volume();
+        return proof.status();
+    }
+
+    @Nullable
+    static HandoffProof verifyExisting(HandoffWire wire, CastHandoff.Identity expected)
+            throws IOException, JSONException {
+        if (!expected.valid() || !wire.live()) {
+            return null;
+        }
+        wire.send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
+        int receiverRequest = wire.nextRequestId();
+        wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "GET_STATUS")
+                .put("requestId", receiverRequest));
+        String transport = null;
+        double volume = 1;
+        while (wire.live()) {
+            CastMessage message = wire.read();
+            if (message == null || !fromReceiver(message) || !SENDER_ID.equals(message.getDestinationId())) {
+                continue;
+            }
+            JSONObject payload = new JSONObject(message.getPayloadUtf8());
+            if (!"RECEIVER_STATUS".equals(payload.optString("type"))
+                    || payload.optInt("requestId", -1) != receiverRequest) {
+                continue;
+            }
+            JSONObject app = matchingApp(payload, expected.appSessionId());
+            if (app == null) {
+                return null;
+            }
+            transport = app.getString("transportId");
+            JSONObject receiverVolume = payload.getJSONObject("status").optJSONObject("volume");
+            if (receiverVolume != null) {
+                volume = receiverVolume.optDouble("level", volume);
+            }
+            break;
+        }
+        if (transport == null || !wire.live()) {
+            return null;
+        }
+        wire.send(transport, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
+        int mediaRequest = wire.nextRequestId();
+        wire.send(transport, NAMESPACE_MEDIA, new JSONObject().put("type", "GET_STATUS")
+                .put("requestId", mediaRequest));
+        while (wire.live()) {
+            CastMessage message = wire.read();
+            if (message == null || !NAMESPACE_MEDIA.equals(message.getNamespace())
+                    || !transport.equals(message.getSourceId())
+                    || !SENDER_ID.equals(message.getDestinationId())) {
+                continue;
+            }
+            JSONObject payload = new JSONObject(message.getPayloadUtf8());
+            if (!"MEDIA_STATUS".equals(payload.optString("type"))
+                    || payload.optInt("requestId", -1) != mediaRequest) {
+                continue;
+            }
+            JSONArray statuses = payload.optJSONArray("status");
+            JSONObject matched = null;
+            if (statuses != null) {
+                for (int i = 0; i < statuses.length(); i++) {
+                    JSONObject status = statuses.getJSONObject(i);
+                    if (status.optInt("mediaSessionId", -1) != expected.mediaSessionId()) {
+                        continue;
+                    }
+                    JSONObject media = status.optJSONObject("media");
+                    if (matched != null || media == null || !expected.matches(expected.appSessionId(),
+                            status.optInt("mediaSessionId", -1), media.optString("contentId"),
+                            status.optString("playerState"))) {
+                        return null;
+                    }
+                    matched = status;
+                }
+            }
+            return matched != null && wire.live() ? new HandoffProof(transport, volume, matched) : null;
+        }
+        return null;
+    }
+
+    private boolean beforeDeadline(long deadlineNanos) {
+        return !closed && !socket.isClosed() && !Thread.currentThread().isInterrupted()
+                && deadlineNanos - System.nanoTime() > 0;
     }
 
     /**
@@ -422,10 +737,7 @@ final class CastConnection implements Closeable {
             return true;
         }
         JSONObject status = receiverStatus.getJSONObject("status");
-        @Nullable JSONObject volume = status.optJSONObject("volume");
-        if (volume != null && volume.has("level")) {
-            volumeLevel = volume.optDouble("level", volumeLevel);
-        }
+        readVolume(receiverStatus);
         JSONArray apps = status.optJSONArray("applications");
         if (apps != null) {
             for (int i = 0; i < apps.length(); i++) {
@@ -441,6 +753,13 @@ final class CastConnection implements Closeable {
         return transportId == null;
     }
 
+    private void readVolume(JSONObject receiverStatus) throws JSONException {
+        JSONObject volume = receiverStatus.getJSONObject("status").optJSONObject("volume");
+        if (volume != null && volume.has("level")) {
+            volumeLevel = volume.optDouble("level", volumeLevel);
+        }
+    }
+
     private void sendMediaCommand(String type, @Nullable Double currentTime) throws IOException, JSONException {
         if (transportId == null || mediaSessionId == 0) {
             return;
@@ -452,11 +771,20 @@ final class CastConnection implements Closeable {
         if (currentTime != null) {
             command.put("currentTime", currentTime);
         }
-        send(transportId, NAMESPACE_MEDIA, command);
+        sendControl(transportId, NAMESPACE_MEDIA, command);
+    }
+
+    private void sendControl(@Nullable String destination, String namespace, JSONObject payload)
+            throws IOException {
+        synchronized (output) {
+            if (canControl()) {
+                send(destination, namespace, payload);
+            }
+        }
     }
 
     private void pingIfDue() throws IOException, JSONException {
-        final long now = System.currentTimeMillis();
+        final long now = monotonicMillis();
         if (now - lastPingTime >= HEARTBEAT_INTERVAL_MILLISECONDS) {
             if (now - lastPingTime > SILENCE_TIMEOUT_MILLISECONDS) {
                 // Nothing was read for a while, such as during the download of a video, so the silence
@@ -494,38 +822,37 @@ final class CastConnection implements Closeable {
      */
     @Nullable
     private CastMessage read() throws IOException, JSONException {
-        while (true) {
-            final int length;
-            try {
-                length = input.readInt();
-            } catch (SocketTimeoutException ex) {
-                if (System.currentTimeMillis() - lastMessageTime > SILENCE_TIMEOUT_MILLISECONDS) {
-                    // The device answers each ping, so it is gone, such as when it lost power.
-                    // The connection itself can take many minutes to time out then.
-                    close();
-                    throw new IOException("Cast device stopped answering");
-                }
-                return null;
+        byte[] bytes;
+        try {
+            bytes = frames.read(input);
+        } catch (SocketTimeoutException ex) {
+            if (monotonicMillis() - lastMessageTime > SILENCE_TIMEOUT_MILLISECONDS) {
+                throw new IOException("Cast device stopped answering", ex);
             }
-            lastMessageTime = System.currentTimeMillis();
-            if (length <= 0 || length > MAX_MESSAGE_BYTES) {
-                throw new IOException("Invalid Cast message length: " + length);
-            }
-            byte[] bytes = new byte[length];
-            input.readFully(bytes);
-            CastMessage message = CastMessage.parseFrom(bytes);
-            if (!NAMESPACE_HEARTBEAT.equals(message.getNamespace())) {
-                return message;
-            }
-            if ("PING".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) {
-                send(message.getSourceId(), NAMESPACE_HEARTBEAT, new JSONObject().put("type", "PONG"));
-            }
+            return null;
         }
+        if (bytes == null) {
+            if (monotonicMillis() - lastMessageTime > SILENCE_TIMEOUT_MILLISECONDS) {
+                throw new IOException("Cast device sent no complete frame");
+            }
+            return null;
+        }
+        lastMessageTime = monotonicMillis();
+        CastMessage message = CastMessage.parseFrom(bytes);
+        if (!NAMESPACE_HEARTBEAT.equals(message.getNamespace())) {
+            return message;
+        }
+        if ("PING".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) {
+            send(message.getSourceId(), NAMESPACE_HEARTBEAT, new JSONObject().put("type", "PONG"));
+        }
+        return null;
     }
 
     @Override
     public void close() {
         closed = true;
+        commandsSuspended = true;
+        cancelVerification();
         try {
             socket.close();
         } catch (IOException ex) {

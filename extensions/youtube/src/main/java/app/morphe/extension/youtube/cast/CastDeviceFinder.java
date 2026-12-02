@@ -107,6 +107,7 @@ final class CastDeviceFinder {
 
     private final NsdManager manager;
     private final Consumer<CastDevice> onFound;
+    private final boolean includeAudio;
     /**
      * Services waiting to be resolved. Older Android versions resolve one service at a time.
      */
@@ -160,8 +161,14 @@ final class CastDeviceFinder {
      * @param onFound Called on the main thread for each device found.
      */
     CastDeviceFinder(Context context, Consumer<CastDevice> onFound) {
+        this(context, onFound, false);
+    }
+
+    /** Audio-capability endpoints are considered only by the bounded handoff verifier. */
+    CastDeviceFinder(Context context, Consumer<CastDevice> onFound, boolean includeAudio) {
         manager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         this.onFound = onFound;
+        this.includeAudio = includeAudio;
     }
 
     void start() {
@@ -312,7 +319,7 @@ final class CastDeviceFinder {
      */
     private void onResolved(NsdServiceInfo service, @Nullable InetAddress host) {
         resolving = false;
-        if (!stopped && host != null && hasVideoOutput(service)) {
+        if (!stopped && host != null && (includeAudio || hasVideoOutput(service))) {
             onFound.accept(new CastDevice(getName(service), host, service.getPort()));
         }
         resolveNext();

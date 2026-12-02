@@ -1,0 +1,116 @@
+/*
+ * Copyright 2026 Morphe.
+ * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
+ */
+package app.morphe.extension.youtube.cast;
+
+import java.net.InetAddress;
+import java.util.ArrayDeque;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/** Bounded, read-only reattachment policy. Discovery is a hint, never proof of ownership. */
+final class CastHandoff {
+    static final long WINDOW_NANOS = TimeUnit.SECONDS.toNanos(8);
+    static final long ATTEMPT_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(1500);
+    private static final int MAX_ENDPOINTS = 8;
+    private static final int MAX_ATTEMPTS = 4;
+
+    record Identity(String appSessionId, int mediaSessionId, String contentId) {
+        boolean valid() {
+            return appSessionId != null && !appSessionId.isEmpty() && mediaSessionId > 0
+                    && contentId != null && !contentId.isEmpty();
+        }
+
+        boolean matches(String app, int media, String content, String state) {
+            return valid() && appSessionId.equals(app) && mediaSessionId == media
+                    && contentId.equals(content) && ("PLAYING".equals(state)
+                    || "PAUSED".equals(state) || "BUFFERING".equals(state));
+        }
+    }
+
+    /** One recovery window for one physical host; no guessed ports or other hosts. */
+    static final class Candidates {
+        private final InetAddress host;
+        private final int originalPort;
+        private final LongSupplier clock;
+        private final long started;
+        private final ArrayDeque<Integer> pending = new ArrayDeque<>();
+        private final Set<Integer> seen = new HashSet<>();
+        private boolean retried;
+        private boolean cancelled;
+        private int attempts;
+
+        Candidates(InetAddress host, int originalPort, LongSupplier clock) {
+            if (host == null || originalPort < 1 || originalPort > 65535) {
+                throw new IllegalArgumentException("Invalid original endpoint");
+            }
+            this.host = host;
+            this.originalPort = originalPort;
+            this.clock = clock;
+            started = clock.getAsLong();
+            seen.add(originalPort);
+            pending.add(originalPort);
+        }
+
+        synchronized boolean offer(InetAddress address, int port) {
+            if (remainingNanos() <= 0 || !host.equals(address) || port < 1 || port > 65535
+                    || seen.size() >= MAX_ENDPOINTS || !seen.add(port)) {
+                return false;
+            }
+            pending.add(port);
+            notifyAll();
+            return true;
+        }
+
+        synchronized long remainingNanos() {
+            long elapsed = clock.getAsLong() - started;
+            return cancelled || elapsed < 0 || elapsed >= WINDOW_NANOS ? 0 : WINDOW_NANOS - elapsed;
+        }
+
+        /** 0: wait for discovery/retry; -1: closed/exhausted; positive: verified-source candidate port. */
+        synchronized int pollPort() {
+            if (remainingNanos() <= 0 || attempts >= MAX_ATTEMPTS) {
+                return -1;
+            }
+            Integer port = pending.poll();
+            if (port == null && !retried && clock.getAsLong() - started >= RETRY_NANOS) {
+                retried = true;
+                port = originalPort;
+            }
+            if (port == null) {
+                return 0;
+            }
+            attempts++;
+            return port;
+        }
+
+        synchronized int awaitPort() throws InterruptedException {
+            for (;;) {
+                int port = pollPort();
+                if (port != 0) {
+                    return port;
+                }
+                long waitNanos = remainingNanos();
+                if (!retried) {
+                    waitNanos = Math.min(waitNanos,
+                            Math.max(1, RETRY_NANOS - (clock.getAsLong() - started)));
+                }
+                if (waitNanos > 0) {
+                    TimeUnit.NANOSECONDS.timedWait(this, waitNanos);
+                }
+            }
+        }
+
+        synchronized void cancel() {
+            cancelled = true;
+            pending.clear();
+            notifyAll();
+        }
+    }
+
+    private CastHandoff() { }
+}
