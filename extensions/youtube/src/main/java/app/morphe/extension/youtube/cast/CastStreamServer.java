@@ -125,11 +125,15 @@ final class CastStreamServer implements Closeable {
         return "http://" + host + ":" + serverSocket.getLocalPort() + root + path;
     }
 
+    boolean isOpen() {
+        return !serverSocket.isClosed();
+    }
+
     private void acceptConnections() {
         while (!serverSocket.isClosed()) {
             try {
                 Socket socket = serverSocket.accept();
-                if (!client.equals(socket.getInetAddress())) {
+                if (!CastHandoff.sameHost(client, socket.getInetAddress())) {
                     Logger.printDebug(() -> "Refusing cast request from " + socket.getInetAddress());
                     socket.close();
                     continue;
@@ -142,6 +146,9 @@ final class CastStreamServer implements Closeable {
             } catch (IOException ex) {
                 if (!serverSocket.isClosed()) {
                     Logger.printException(() -> "Cast server failure", ex);
+                    try {
+                        serverSocket.close();
+                    } catch (IOException ignored) { }
                 }
                 return;
             }

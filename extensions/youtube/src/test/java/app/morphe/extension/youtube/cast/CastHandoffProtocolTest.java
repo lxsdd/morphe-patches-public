@@ -25,6 +25,8 @@ public class CastHandoffProtocolTest {
         final List<Sent> sent = new ArrayList<>();
         int request = 1;
         boolean live = true;
+        CastHandoff.Rejection rejection;
+        @Override public void rejected(CastHandoff.Rejection reason) { rejection = reason; }
         @Override public void send(String destination, String namespace, JSONObject payload) {
             sent.add(new Sent(destination, namespace, payload.optString("type"), payload.optInt("requestId", 0)));
         }
@@ -80,6 +82,7 @@ public class CastHandoffProtocolTest {
         assertEquals("new-transport", proof.transport());
         assertEquals(.4, proof.volume(), .001);
         assertEquals(123, proof.status().optInt("currentTime"));
+        assertNull(w.rejection);
         assertEquals(List.of(
                 new Sent("receiver-0", CONNECTION, "CONNECT", 0),
                 new Sent("receiver-0", RECEIVER, "GET_STATUS", 1),
@@ -175,14 +178,51 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void rejectsWrongMediaWithSpecificPrivacySafeReason() throws Exception {
+        JSONArray[] states = {
+                new JSONArray().put(status(8, "synthetic-content", "PLAYING")),
+                new JSONArray().put(status(7, "other-content", "PLAYING")),
+                new JSONArray().put(status(7, "synthetic-content", "IDLE")),
+                new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                        .put(status(7, "synthetic-content", "PLAYING"))
+        };
+        CastHandoff.Rejection[] reasons = {
+                CastHandoff.Rejection.MEDIA_SESSION_MISMATCH, CastHandoff.Rejection.CONTENT_MISMATCH,
+                CastHandoff.Rejection.MEDIA_NOT_ACTIVE, CastHandoff.Rejection.AMBIGUOUS_MEDIA
+        };
+        for (int i = 0; i < states.length; i++) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            media(w, states[i]);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(reasons[i], w.rejection);
+        }
+    }
+
+    @Test
+    public void onlyOwnReceiverAndTransportCloseTriggerHandoff() throws Exception {
+        JSONObject close = new JSONObject().put("type", "CLOSE");
+        assertTrue(CastConnection.isSessionClose(frame("receiver-0", "sender-0", CONNECTION, close), "transport"));
+        assertTrue(CastConnection.isSessionClose(frame("transport", "*", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("transport", "other", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("other", "sender-0", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("receiver-0", "sender-0", MEDIA, close), "transport"));
+    }
+
+    @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
         cancelled.live = false;
         assertNull(CastConnection.verifyExisting(cancelled, ID));
         assertTrue(cancelled.sent.isEmpty());
+        assertEquals(CastHandoff.Rejection.DEADLINE, cancelled.rejection);
+        Wire noReceiver = new Wire();
+        assertNull(CastConnection.verifyExisting(noReceiver, ID));
+        assertEquals(CastHandoff.Rejection.RECEIVER_STATUS_TIMEOUT, noReceiver.rejection);
         Wire noMedia = new Wire();
         receiver(noMedia, new JSONArray().put(app("app", "new-transport")));
         assertNull(CastConnection.verifyExisting(noMedia, ID));
         assertEquals(4, noMedia.sent.size());
+        assertEquals(CastHandoff.Rejection.MEDIA_STATUS_TIMEOUT, noMedia.rejection);
     }
 }

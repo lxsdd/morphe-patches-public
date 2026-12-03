@@ -21,6 +21,25 @@ final class CastHandoff {
     private static final int MAX_ENDPOINTS = 8;
     private static final int MAX_ATTEMPTS = 4;
 
+    /** Fixed diagnostic codes only; never include host, certificate, URL or session identifiers. */
+    enum Rejection {
+        IDENTITY_MISSING, TLS_PEER_CHANGED, LOCAL_ADDRESS_CHANGED, MEDIA_SERVER_UNAVAILABLE,
+        RECEIVER_STATUS_TIMEOUT, APP_SESSION_MISMATCH, RECEIVER_MOVED_AGAIN, CHANNEL_CLOSED,
+        MEDIA_STATUS_TIMEOUT, MEDIA_SESSION_MISMATCH, AMBIGUOUS_MEDIA, CONTENT_MISMATCH,
+        MEDIA_NOT_ACTIVE, DEADLINE, IO, INVALID_STATUS, OWNERSHIP_LOST
+    }
+
+    static final class ProofFailure extends java.io.IOException {
+        private final Rejection reason;
+
+        ProofFailure(Rejection reason) {
+            super(reason.name());
+            this.reason = reason;
+        }
+
+        Rejection reason() { return reason; }
+    }
+
     record Identity(String appSessionId, int mediaSessionId, String contentId) {
         boolean valid() {
             return appSessionId != null && !appSessionId.isEmpty() && mediaSessionId > 0

@@ -182,7 +182,7 @@ final class CastConnection implements Closeable {
             candidate.startHandshake();
             byte[] certificate = candidate.getSession().getPeerCertificates()[0].getEncoded();
             if (expectedPeer != null && !MessageDigest.isEqual(expectedPeer, certificate)) {
-                throw new IOException("Cast handoff peer changed");
+                throw new CastHandoff.ProofFailure(CastHandoff.Rejection.TLS_PEER_CHANGED);
             }
             socket = candidate;
             input = new DataInputStream(socket.getInputStream());
@@ -195,6 +195,7 @@ final class CastConnection implements Closeable {
                     candidate.close();
                 } catch (IOException ignored) { }
             }
+            if (ex instanceof CastHandoff.ProofFailure failure) throw failure;
             throw new IOException("Could not establish Cast connection", ex);
         }
     }
@@ -562,7 +563,7 @@ final class CastConnection implements Closeable {
                         }
                     }
                     case "CLOSE" -> {
-                        if (fromApp(message, NAMESPACE_CONNECTION)) {
+                        if (isSessionClose(message, transportId)) {
                             return handoffOrEnd();
                         }
                     }
@@ -576,6 +577,11 @@ final class CastConnection implements Closeable {
             Logger.printInfo(() -> "Invalid Cast status", ex);
         }
         return ReadEnd.TERMINAL;
+    }
+
+    static boolean isSessionClose(CastMessage message, String transport) {
+        return forThisSender(message) && NAMESPACE_CONNECTION.equals(message.getNamespace())
+                && (RECEIVER_ID.equals(message.getSourceId()) || message.getSourceId().equals(transport));
     }
 
     private boolean fromApp(CastMessage message, String namespace) {
@@ -616,6 +622,12 @@ final class CastConnection implements Closeable {
         @Nullable CastMessage read() throws IOException, JSONException;
         int nextRequestId();
         boolean live();
+        default void rejected(CastHandoff.Rejection reason) { }
+    }
+
+    private static HandoffProof reject(HandoffWire wire, CastHandoff.Rejection reason) {
+        wire.rejected(reason);
+        return null;
     }
 
     record HandoffProof(String transport, double volume, JSONObject status) { }
@@ -625,7 +637,8 @@ final class CastConnection implements Closeable {
      * This connection has not yet been published to the service's command path.
      */
     @Nullable
-    JSONObject reattach(CastHandoff.Identity expected, long deadlineNanos)
+    JSONObject reattach(CastHandoff.Identity expected, long deadlineNanos,
+                        java.util.function.Consumer<CastHandoff.Rejection> rejection)
             throws IOException, JSONException {
         HandoffProof proof = verifyExisting(new HandoffWire() {
             @Override
@@ -647,8 +660,15 @@ final class CastConnection implements Closeable {
             public boolean live() {
                 return beforeDeadline(deadlineNanos);
             }
+
+            @Override
+            public void rejected(CastHandoff.Rejection reason) {
+                rejection.accept(reason);
+            }
         }, expected);
-        if (proof == null || !beforeDeadline(deadlineNanos)) {
+        if (proof == null) return null;
+        if (!beforeDeadline(deadlineNanos)) {
+            rejection.accept(CastHandoff.Rejection.DEADLINE);
             return null;
         }
         transportId = proof.transport();
@@ -662,9 +682,8 @@ final class CastConnection implements Closeable {
     @Nullable
     static HandoffProof verifyExisting(HandoffWire wire, CastHandoff.Identity expected)
             throws IOException, JSONException {
-        if (!expected.valid() || !wire.live()) {
-            return null;
-        }
+        if (!expected.valid()) return reject(wire, CastHandoff.Rejection.IDENTITY_MISSING);
+        if (!wire.live()) return reject(wire, CastHandoff.Rejection.DEADLINE);
         wire.send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
         int receiverRequest = wire.nextRequestId();
         wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "GET_STATUS")
@@ -682,9 +701,7 @@ final class CastConnection implements Closeable {
                 continue;
             }
             JSONObject app = matchingApp(payload, expected.appSessionId());
-            if (app == null) {
-                return null;
-            }
+            if (app == null) return reject(wire, CastHandoff.Rejection.APP_SESSION_MISMATCH);
             transport = app.getString("transportId");
             JSONObject receiverVolume = payload.getJSONObject("status").optJSONObject("volume");
             if (receiverVolume != null) {
@@ -693,7 +710,7 @@ final class CastConnection implements Closeable {
             break;
         }
         if (transport == null || !wire.live()) {
-            return null;
+            return reject(wire, CastHandoff.Rejection.RECEIVER_STATUS_TIMEOUT);
         }
         wire.send(transport, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
         int mediaRequest = wire.nextRequestId();
@@ -708,13 +725,17 @@ final class CastConnection implements Closeable {
                 JSONObject update = new JSONObject(message.getPayloadUtf8());
                 if ("RECEIVER_STATUS".equals(update.optString("type"))) {
                     JSONObject app = matchingApp(update, expected.appSessionId());
-                    if (app == null || !transport.equals(app.optString("transportId"))) return null;
+                    if (app == null || !transport.equals(app.optString("transportId"))) {
+                        return reject(wire, CastHandoff.Rejection.RECEIVER_MOVED_AGAIN);
+                    }
                 }
                 continue;
             }
             if (NAMESPACE_CONNECTION.equals(message.getNamespace())
                     && (transport.equals(message.getSourceId()) || RECEIVER_ID.equals(message.getSourceId()))) {
-                if ("CLOSE".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) return null;
+                if ("CLOSE".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) {
+                    return reject(wire, CastHandoff.Rejection.CHANNEL_CLOSED);
+                }
                 continue;
             }
             if (!NAMESPACE_MEDIA.equals(message.getNamespace()) || !transport.equals(message.getSourceId())
@@ -733,17 +754,22 @@ final class CastConnection implements Closeable {
                         continue;
                     }
                     JSONObject media = status.optJSONObject("media");
-                    if (matched != null || media == null || !expected.matches(expected.appSessionId(),
-                            status.optInt("mediaSessionId", -1), media.optString("contentId"),
-                            status.optString("playerState"))) {
-                        return null;
+                    if (matched != null) return reject(wire, CastHandoff.Rejection.AMBIGUOUS_MEDIA);
+                    if (media == null || !expected.contentId().equals(media.optString("contentId"))) {
+                        return reject(wire, CastHandoff.Rejection.CONTENT_MISMATCH);
+                    }
+                    if (!expected.matches(expected.appSessionId(), status.optInt("mediaSessionId", -1),
+                            media.optString("contentId"), status.optString("playerState"))) {
+                        return reject(wire, CastHandoff.Rejection.MEDIA_NOT_ACTIVE);
                     }
                     matched = status;
                 }
             }
-            return matched != null && wire.live() ? new HandoffProof(transport, volume, matched) : null;
+            if (matched == null) return reject(wire, CastHandoff.Rejection.MEDIA_SESSION_MISMATCH);
+            if (!wire.live()) return reject(wire, CastHandoff.Rejection.DEADLINE);
+            return new HandoffProof(transport, volume, matched);
         }
-        return null;
+        return reject(wire, CastHandoff.Rejection.MEDIA_STATUS_TIMEOUT);
     }
 
     private static boolean forThisSender(CastMessage message) {

@@ -355,18 +355,27 @@ public final class CastAdFreeService extends Service {
         Thread owner = Thread.currentThread();
         CastHandoff.Identity expected = previous.handoffIdentity();
         if (!expected.valid()) {
+            logHandoffRejection(CastHandoff.Rejection.IDENTITY_MISSING);
             return null;
         }
         InetAddress localAddress = previous.getLocalAddress();
         byte[] peer = previous.getPeerCertificate();
         CastHandoff.Candidates candidates = new CastHandoff.Candidates(host, previous.getRemotePort(), System::nanoTime);
+        final CastStreamServer retainedServer;
         synchronized (lifecycleLock) {
             if (!ownsWorker() || connection != previous) {
+                return null;
+            }
+            retainedServer = server;
+            if (retainedServer == null || !retainedServer.isOpen()) {
+                logHandoffRejection(CastHandoff.Rejection.MEDIA_SERVER_UNAVAILABLE);
                 return null;
             }
             verifyingHandoff = true;
             connection = null;
         }
+        final long started = System.nanoTime();
+        Logger.printInfo(() -> "Cast handoff BEGIN server_retained=true");
         previous.close();
         // Discover only during the bounded verification interval. A discovery record is not proof.
         CastDeviceFinder finder = new CastDeviceFinder(this,
@@ -387,8 +396,13 @@ public final class CastAdFreeService extends Service {
                 }
             }
         });
+        int attempts = 0;
         try {
             while (ownsWorker()) {
+                if (!retainedServer.isOpen()) {
+                    logHandoffRejection(CastHandoff.Rejection.MEDIA_SERVER_UNAVAILABLE);
+                    break;
+                }
                 int port = candidates.awaitPort();
                 if (port < 0 || !ownsWorker()) {
                     break;
@@ -398,6 +412,7 @@ public final class CastAdFreeService extends Service {
                     break;
                 }
                 long deadline = System.nanoTime() + attempt;
+                attempts++;
                 CastConnection candidate = null;
                 boolean adopted = false;
                 try {
@@ -410,12 +425,14 @@ public final class CastAdFreeService extends Service {
                         verifyingConnection = candidate;
                     }
                     if (!CastHandoff.sameHost(localAddress, candidate.getLocalAddress())) {
+                        logHandoffRejection(CastHandoff.Rejection.LOCAL_ADDRESS_CHANGED);
                         continue;
                     }
-                    JSONObject status = candidate.reattach(expected, deadline);
+                    JSONObject status = candidate.reattach(expected, deadline, CastAdFreeService::logHandoffRejection);
                     synchronized (lifecycleLock) {
-                        if (status != null && ownsWorker() && verifyingHandoff
-                                && verifyingConnection == candidate && candidates.remainingNanos() > 0
+                        if (status != null && ownsWorker() && verifyingHandoff && server == retainedServer
+                                && retainedServer.isOpen() && verifyingConnection == candidate
+                                && candidates.remainingNanos() > 0
                                 && deadline - System.nanoTime() > 0 && candidate.claimVerification()) {
                             connection = candidate;
                             verifyingConnection = null;
@@ -429,13 +446,25 @@ public final class CastAdFreeService extends Service {
                                 session.setVolume(candidate.getVolumeLevel());
                             }
                             listener.onMediaStatus(status);
-                            Logger.printDebug(() -> "Cast handoff verified; existing media retained");
+                            final int count = attempts;
+                            final long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                            Logger.printInfo(() -> "Cast handoff ADOPTED server_retained=true attempts="
+                                    + count + " elapsed_ms=" + elapsed);
                             return candidate;
                         }
                     }
-                } catch (IOException | JSONException ex) {
-                    // A candidate may have disappeared or failed identity proof. Do not launch it.
-                    Logger.printDebug(() -> "Cast handoff candidate unavailable");
+                    if (status != null) {
+                        logHandoffRejection(!retainedServer.isOpen()
+                                ? CastHandoff.Rejection.MEDIA_SERVER_UNAVAILABLE
+                                : !ownsWorker() ? CastHandoff.Rejection.OWNERSHIP_LOST : CastHandoff.Rejection.DEADLINE);
+                    }
+                } catch (CastHandoff.ProofFailure ex) {
+                    logHandoffRejection(ex.reason());
+                } catch (IOException ex) {
+                    logHandoffRejection(deadline - System.nanoTime() <= 0
+                            ? CastHandoff.Rejection.DEADLINE : CastHandoff.Rejection.IO);
+                } catch (JSONException ex) {
+                    logHandoffRejection(CastHandoff.Rejection.INVALID_STATUS);
                 } finally {
                     synchronized (lifecycleLock) {
                         if (verifyingConnection == candidate) {
@@ -447,7 +476,9 @@ public final class CastAdFreeService extends Service {
                     }
                 }
             }
-            Logger.printDebug(() -> "Cast handoff ended without matching existing media");
+            final int count = attempts;
+            final long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            Logger.printInfo(() -> "Cast handoff NOT_ADOPTED attempts=" + count + " elapsed_ms=" + elapsed);
             return null;
         } finally {
             candidates.cancel();
@@ -459,6 +490,10 @@ public final class CastAdFreeService extends Service {
                 }
             }
         }
+    }
+
+    private static void logHandoffRejection(CastHandoff.Rejection reason) {
+        Logger.printInfo(() -> "Cast handoff REJECTED reason=" + reason.name());
     }
 
     /**
