@@ -53,6 +53,8 @@ public class CastStreamServerTest {
             assertTrue(server.isOpen());
         }
         assertFalse(server.isOpen());
+        assertTrue("Server accept loop failed to terminate",
+                server.awaitListenerStopped(2, java.util.concurrent.TimeUnit.SECONDS));
         URI endpoint = URI.create(url);
         // Assert the listener itself refuses a newly opened TCP connection, not merely that
         // a particular HTTP request fails. An accepted connection is a real test failure.
@@ -61,6 +63,29 @@ public class CastStreamServerTest {
                 socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 2000);
                 fail("Closed server accepted a new TCP connection");
             } catch (java.net.ConnectException expected) { }
+        }
+    }
+
+    @Test public void terminalCloseRevokesAnIncompleteRequestAndNeverReopens() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        CastStreamServer server = new CastStreamServer(loopback, loopback);
+        try (server; Socket socket = new Socket()) {
+            server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{1,2,3}, "video/mp4"));
+            URI endpoint = URI.create(server.getUrl("video0/media.mp4"));
+            socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 2000);
+            socket.setSoTimeout(2000);
+            socket.getOutputStream().write(("GET " + endpoint.getRawPath() + " HTTP/1.1\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            server.close();
+            server.close();
+            assertFalse(server.isOpen());
+            assertTrue(server.awaitListenerStopped(2, java.util.concurrent.TimeUnit.SECONDS));
+            server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{9}, "video/mp4"));
+            assertFalse(server.isOpen());
+            try {
+                assertEquals("No bytes may be served after terminal close", -1, socket.getInputStream().read());
+            } catch (java.net.SocketException expected) { }
         }
     }
 
