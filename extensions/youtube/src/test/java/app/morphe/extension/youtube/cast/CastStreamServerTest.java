@@ -5,23 +5,35 @@
 package app.morphe.extension.youtube.cast;
 
 import org.junit.Test;
-import java.net.HttpURLConnection;
 import java.net.InetAddress;
-import java.net.URL;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import static org.junit.Assert.*;
 
 /** Real loopback HTTP regression, no Android hardware, upstream media or external network. */
 public class CastStreamServerTest {
     private static byte[] read(String url, String range, int expectedCode) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
-        connection.setConnectTimeout(2000);
-        connection.setReadTimeout(2000);
-        try {
-            if (range != null) connection.setRequestProperty("Range", range);
-            assertEquals(expectedCode, connection.getResponseCode());
-            try (var input = connection.getInputStream()) { return input.readAllBytes(); }
-        } finally {
-            connection.disconnect();
+        // A fresh raw TCP connection is essential here. A JVM-wide HTTP response cache or
+        // connection pool can otherwise satisfy the request without touching the listener.
+        URI uri = URI.create(url);
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+            socket.setSoTimeout(2000);
+            String request = "GET " + uri.getRawPath() + " HTTP/1.1\r\n"
+                    + "Host: " + uri.getHost() + ":" + uri.getPort() + "\r\nConnection: close\r\n"
+                    + (range == null ? "" : "Range: " + range + "\r\n") + "\r\n";
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            byte[] response = socket.getInputStream().readAllBytes();
+            String wire = new String(response, StandardCharsets.ISO_8859_1);
+            int headerEnd = wire.indexOf("\r\n\r\n");
+            assertTrue("Missing HTTP response header", headerEnd >= 0);
+            assertTrue("Unexpected HTTP status: " + wire.substring(0, wire.indexOf("\r\n")),
+                    wire.startsWith("HTTP/1.1 " + expectedCode + " "));
+            return Arrays.copyOfRange(response, headerEnd + 4, response.length);
         }
     }
 
@@ -41,10 +53,15 @@ public class CastStreamServerTest {
             assertTrue(server.isOpen());
         }
         assertFalse(server.isOpen());
-        try {
-            read(url, null, 200);
-            fail("Closed server accepted a new request");
-        } catch (java.io.IOException expected) { }
+        URI endpoint = URI.create(url);
+        // Assert the listener itself refuses a newly opened TCP connection, not merely that
+        // a particular HTTP request fails. An accepted connection is a real test failure.
+        try (Socket socket = new Socket()) {
+            try {
+                socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 2000);
+                fail("Closed server accepted a new TCP connection");
+            } catch (java.net.ConnectException expected) { }
+        }
     }
 
     @Test public void clearRetiresOldPathWithoutClosingListener() throws Exception {
@@ -53,10 +70,7 @@ public class CastStreamServerTest {
             server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{1}, "video/mp4"));
             String old = server.getUrl("video0/media.mp4");
             server.clear();
-            HttpURLConnection connection = (HttpURLConnection) new URL(old).openConnection(java.net.Proxy.NO_PROXY);
-            connection.setConnectTimeout(2000);
-            connection.setReadTimeout(2000);
-            try { assertEquals(404, connection.getResponseCode()); } finally { connection.disconnect(); }
+            assertArrayEquals(new byte[0], read(old, null, 404));
             assertTrue(server.isOpen());
             server.put("video1/media.mp4", CastStreamServer.bytes(new byte[]{2}, "video/mp4"));
             assertArrayEquals(new byte[]{2}, read(server.getUrl("video1/media.mp4"), null, 200));
