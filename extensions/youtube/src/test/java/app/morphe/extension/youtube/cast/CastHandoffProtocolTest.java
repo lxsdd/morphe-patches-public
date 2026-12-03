@@ -1,0 +1,286 @@
+/*
+ * Copyright 2026 Morphe.
+ * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
+ */
+package app.morphe.extension.youtube.cast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import app.morphe.extension.youtube.cast.CastChannel.CastMessage;
+import static org.junit.Assert.*;
+
+public class CastHandoffProtocolTest {
+    private static final String RECEIVER = "urn:x-cast:com.google.cast.receiver";
+    private static final String MEDIA = "urn:x-cast:com.google.cast.media";
+    private static final String CONNECTION = "urn:x-cast:com.google.cast.tp.connection";
+    private static final CastHandoff.Identity ID = new CastHandoff.Identity("app", 7, "synthetic-content");
+    private record Sent(String destination, String namespace, String type, int request) { }
+
+    private static final class Wire implements CastConnection.HandoffWire {
+        final ArrayDeque<CastMessage> responses = new ArrayDeque<>();
+        final List<Sent> sent = new ArrayList<>();
+        int request = 1;
+        boolean live = true;
+        CastHandoff.Rejection rejection;
+        CastTransferHint.ReceiverComparison comparison;
+        CastTransferHint.MediaComparison mediaComparison;
+        @Override public void compared(CastTransferHint.ReceiverComparison value) { comparison = value; }
+        @Override public void comparedMedia(CastTransferHint.MediaComparison value) { mediaComparison = value; }
+        @Override public void rejected(CastHandoff.Rejection reason) { rejection = reason; }
+        @Override public void send(String destination, String namespace, JSONObject payload) {
+            sent.add(new Sent(destination, namespace, payload.optString("type"), payload.optInt("requestId", 0)));
+        }
+        @Override public CastMessage read() {
+            CastMessage frame = responses.poll();
+            if (frame == null) live = false;
+            return frame;
+        }
+        @Override public int nextRequestId() { return request++; }
+        @Override public boolean live() { return live; }
+    }
+
+    private static CastMessage frame(String source, String destination, String namespace, JSONObject json) {
+        return CastMessage.newBuilder().setProtocolVersion(0).setSourceId(source)
+                .setDestinationId(destination).setNamespace(namespace).setPayloadType(0)
+                .setPayloadUtf8(json.toString()).build();
+    }
+
+    private static JSONObject app(String session, String transport) throws Exception {
+        return new JSONObject().put("appId", "CC1AD845").put("sessionId", session).put("transportId", transport);
+    }
+
+    private static JSONObject receiver(int request, JSONArray apps) throws Exception {
+        return new JSONObject().put("type", "RECEIVER_STATUS").put("requestId", request)
+                .put("status", new JSONObject().put("applications", apps)
+                        .put("volume", new JSONObject().put("level", .4)));
+    }
+
+    private static JSONObject status(int media, String content, String state) throws Exception {
+        return new JSONObject().put("mediaSessionId", media).put("playerState", state)
+                .put("media", new JSONObject().put("contentId", content));
+    }
+
+    private static JSONObject media(int request, JSONArray statuses) throws Exception {
+        return new JSONObject().put("type", "MEDIA_STATUS").put("requestId", request).put("status", statuses);
+    }
+
+    private static void receiver(Wire w, JSONArray apps) throws Exception {
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER, receiver(1, apps)));
+    }
+
+    private static void media(Wire w, JSONArray statuses) throws Exception {
+        w.responses.add(frame("new-transport", "sender-0", MEDIA, media(2, statuses)));
+    }
+
+    @Test
+    public void reattachesWithoutLaunchingLoadingStoppingOrReplaying() throws Exception {
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("app", "new-transport")));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING").put("currentTime", 123)));
+        var proof = CastConnection.verifyExisting(w, ID);
+        assertNotNull(proof);
+        assertEquals("new-transport", proof.transport());
+        assertEquals(.4, proof.volume(), .001);
+        assertEquals(123, proof.status().optInt("currentTime"));
+        assertNull(w.rejection);
+        assertEquals(1, w.mediaComparison.matchingActive());
+        assertEquals(List.of(
+                new Sent("receiver-0", CONNECTION, "CONNECT", 0),
+                new Sent("receiver-0", RECEIVER, "GET_STATUS", 1),
+                new Sent("new-transport", CONNECTION, "CONNECT", 0),
+                new Sent("new-transport", MEDIA, "GET_STATUS", 2)), w.sent);
+    }
+
+    @Test
+    public void discardsUncorrelatedReceiverAndMediaFrames() throws Exception {
+        Wire w = new Wire();
+        JSONArray apps = new JSONArray().put(app("app", "new-transport"));
+        w.responses.add(frame("other", "sender-0", RECEIVER, receiver(1, apps)));
+        w.responses.add(frame("receiver-0", "other", RECEIVER, receiver(1, apps)));
+        w.responses.add(frame("receiver-0", "sender-0", MEDIA, receiver(1, apps)));
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER, receiver(99, apps)));
+        receiver(w, apps);
+        JSONArray statuses = new JSONArray().put(status(7, "synthetic-content", "PAUSED"));
+        w.responses.add(frame("old-transport", "sender-0", MEDIA, media(2, statuses)));
+        w.responses.add(frame("new-transport", "other", MEDIA, media(2, statuses)));
+        w.responses.add(frame("new-transport", "sender-0", RECEIVER, media(2, statuses)));
+        w.responses.add(frame("new-transport", "sender-0", MEDIA, media(99, statuses)));
+        media(w, statuses);
+        assertNotNull(CastConnection.verifyExisting(w, ID));
+        assertEquals(4, w.sent.size());
+    }
+
+    @Test
+    public void rejectsMissingWrongAndAmbiguousApplicationWithoutMediaCommand() throws Exception {
+        for (JSONArray apps : new JSONArray[]{
+                new JSONArray(), new JSONArray().put(app("other", "new-transport")),
+                new JSONArray().put(app("app", "")),
+                new JSONArray().put(app("app", "new-transport")).put(app("app", "other-transport"))}) {
+            Wire w = new Wire();
+            receiver(w, apps);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(2, w.sent.size());
+        }
+    }
+
+    @Test
+    public void distinguishesMissingReceiverWrongAppSessionMissingTransportAndAmbiguity() throws Exception {
+        JSONArray[] cases = {new JSONArray(),
+                new JSONArray().put(new JSONObject().put("appId", "OTHER").put("sessionId", "app")),
+                new JSONArray().put(app("other", "new-transport")),
+                new JSONArray().put(app("app", "")),
+                new JSONArray().put(app("app", "first")).put(app("app", "second"))};
+        CastHandoff.Rejection[] reasons = {CastHandoff.Rejection.RECEIVER_APP_ABSENT,
+                CastHandoff.Rejection.RECEIVER_APP_OTHER, CastHandoff.Rejection.APP_SESSION_MISMATCH,
+                CastHandoff.Rejection.APP_TRANSPORT_MISSING, CastHandoff.Rejection.AMBIGUOUS_APP};
+        for (int i = 0; i < cases.length; i++) {
+            Wire w = new Wire();
+            receiver(w, cases[i]);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(reasons[i], w.rejection);
+            assertNotNull(w.comparison);
+            assertEquals(2, w.sent.size());
+        }
+    }
+
+    @Test
+    public void rejectsWrongContentMediaSessionTerminalAndAmbiguousMedia() throws Exception {
+        for (JSONArray statuses : new JSONArray[]{
+                new JSONArray(),
+                new JSONArray().put(status(8, "synthetic-content", "PLAYING")),
+                new JSONArray().put(status(7, "other-content", "PLAYING")),
+                new JSONArray().put(status(7, "synthetic-content", "IDLE")),
+                new JSONArray().put(new JSONObject().put("mediaSessionId", 7).put("playerState", "PLAYING")),
+                new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                        .put(status(7, "synthetic-content", "PLAYING"))}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            media(w, statuses);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(4, w.sent.size());
+            assertTrue(w.sent.stream().allMatch(s -> s.type().equals("CONNECT") || s.type().equals("GET_STATUS")));
+        }
+    }
+
+    @Test
+    public void laterReceiverChangeInvalidatesEvenCorrelatedMediaReply() throws Exception {
+        for (JSONArray changed : new JSONArray[]{new JSONArray(),
+                new JSONArray().put(app("app", "moved-again")),
+                new JSONArray().put(app("other", "new-transport"))}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(0, changed)));
+            media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(4, w.sent.size());
+        }
+    }
+
+    @Test
+    public void closeDuringProofRejectsCandidateButUnrelatedCloseDoesNot() throws Exception {
+        for (String source : new String[]{"receiver-0", "new-transport", "unrelated"}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            w.responses.add(frame(source, "sender-0", CONNECTION, new JSONObject().put("type", "CLOSE")));
+            media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+            if (source.equals("unrelated")) assertNotNull(CastConnection.verifyExisting(w, ID));
+            else assertNull(CastConnection.verifyExisting(w, ID));
+        }
+    }
+
+    @Test
+    public void unchangedReceiverUpdateDoesNotInvalidateProof() throws Exception {
+        Wire w = new Wire();
+        JSONArray apps = new JSONArray().put(app("app", "new-transport"));
+        receiver(w, apps);
+        w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(0, apps)));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "BUFFERING")));
+        assertNotNull(CastConnection.verifyExisting(w, ID));
+    }
+
+    @Test
+    public void rejectsWrongMediaWithSpecificPrivacySafeReason() throws Exception {
+        JSONArray[] states = {
+                new JSONArray().put(status(8, "synthetic-content", "PLAYING")),
+                new JSONArray().put(status(7, "other-content", "PLAYING")),
+                new JSONArray().put(status(7, "synthetic-content", "IDLE")),
+                new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                        .put(status(7, "synthetic-content", "PLAYING"))
+        };
+        CastHandoff.Rejection[] reasons = {
+                CastHandoff.Rejection.MEDIA_SESSION_MISMATCH, CastHandoff.Rejection.CONTENT_MISMATCH,
+                CastHandoff.Rejection.MEDIA_NOT_ACTIVE, CastHandoff.Rejection.AMBIGUOUS_MEDIA
+        };
+        for (int i = 0; i < states.length; i++) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            media(w, states[i]);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(reasons[i], w.rejection);
+        }
+    }
+
+    @Test
+    public void onlyOwnReceiverAndTransportCloseTriggerHandoff() throws Exception {
+        JSONObject close = new JSONObject().put("type", "CLOSE");
+        assertTrue(CastConnection.isSessionClose(frame("receiver-0", "sender-0", CONNECTION, close), "transport"));
+        assertTrue(CastConnection.isSessionClose(frame("transport", "*", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("transport", "other", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("other", "sender-0", CONNECTION, close), "transport"));
+        assertFalse(CastConnection.isSessionClose(frame("receiver-0", "sender-0", MEDIA, close), "transport"));
+    }
+
+    @Test
+    public void movedReceiverWithSameAppSessionAndMediaIsAdoptableButHintAloneNeverProvesIt() throws Exception {
+        var host = java.net.InetAddress.getByAddress(new byte[]{127,0,0,1});
+        var candidates = new CastHandoff.Candidates(host, 8009, System::nanoTime);
+        assertEquals(8009, candidates.pollPort());
+        Wire physical = new Wire();
+        receiver(physical, new JSONArray()); // old physical endpoint no longer owns the application
+        assertNull(CastConnection.verifyExisting(physical, ID));
+        assertEquals(CastHandoff.Rejection.RECEIVER_APP_ABSENT, physical.rejection);
+        JSONObject update = new JSONObject().put("type","PLAYBACK_SESSION_UPDATED").put("sessionEndpoint",
+                new JSONObject().put("deviceId","0123456789abcdef0123456789abcdef")
+                        .put("ipAddress","127.0.0.1").put("port",32001).put("sessionId","app"));
+        var hint = CastTransferHint.parse(frame("receiver-0","*",CastTransferHint.NAMESPACE,update), ID, host);
+        assertNotNull(hint);
+        assertTrue(candidates.offerTransfer(host,hint.port()));
+        assertEquals(32001,candidates.pollPort());
+        for (boolean correct : new boolean[]{true,false}) {
+            Wire successor = new Wire();
+            receiver(successor,new JSONArray().put(app(correct ? "app" : "foreign-app","new-transport")));
+            media(successor,new JSONArray().put(status(7,"synthetic-content","PLAYING")));
+            var proof = CastConnection.verifyExisting(successor,ID);
+            if (correct) {
+                assertNotNull(proof);
+                assertEquals(4,successor.sent.size());
+            } else {
+                assertNull(proof);
+                assertEquals(CastHandoff.Rejection.APP_SESSION_MISMATCH,successor.rejection);
+                assertEquals(2,successor.sent.size());
+            }
+            assertTrue(successor.sent.stream().allMatch(v -> v.type().equals("CONNECT") || v.type().equals("GET_STATUS")));
+        }
+    }
+
+    @Test
+    public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
+        Wire cancelled = new Wire();
+        cancelled.live = false;
+        assertNull(CastConnection.verifyExisting(cancelled, ID));
+        assertTrue(cancelled.sent.isEmpty());
+        assertEquals(CastHandoff.Rejection.DEADLINE, cancelled.rejection);
+        Wire noReceiver = new Wire();
+        assertNull(CastConnection.verifyExisting(noReceiver, ID));
+        assertEquals(CastHandoff.Rejection.RECEIVER_STATUS_TIMEOUT, noReceiver.rejection);
+        Wire noMedia = new Wire();
+        receiver(noMedia, new JSONArray().put(app("app", "new-transport")));
+        assertNull(CastConnection.verifyExisting(noMedia, ID));
+        assertEquals(4, noMedia.sent.size());
+        assertEquals(CastHandoff.Rejection.MEDIA_STATUS_TIMEOUT, noMedia.rejection);
+    }
+}

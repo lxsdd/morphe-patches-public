@@ -27,8 +27,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import app.morphe.extension.shared.Logger;
 
@@ -88,6 +91,10 @@ final class CastStreamServer implements Closeable {
     private final String root = "/" + UUID.randomUUID() + "/";
     private final Map<String, Source> sources = new ConcurrentHashMap<>();
     private final ServerSocket serverSocket;
+    private final Object listenerLifecycle = new Object();
+    private final Set<Socket> activeRequests = ConcurrentHashMap.newKeySet();
+    private final CountDownLatch listenerStopped = new CountDownLatch(1);
+    private volatile boolean closed;
     private final InetAddress localAddress;
     private final InetAddress client;
 
@@ -107,7 +114,9 @@ final class CastStreamServer implements Closeable {
     }
 
     void put(String path, Source source) {
-        sources.put(path, source);
+        synchronized (listenerLifecycle) {
+            if (!closed) sources.put(path, source);
+        }
     }
 
     /**
@@ -125,31 +134,61 @@ final class CastStreamServer implements Closeable {
         return "http://" + host + ":" + serverSocket.getLocalPort() + root + path;
     }
 
+    boolean isOpen() {
+        return !closed && !serverSocket.isClosed();
+    }
+
+    /** Explicit completion signal; close itself must not join a worker on the Android main thread. */
+    boolean awaitListenerStopped(long timeout, TimeUnit unit) throws InterruptedException {
+        return listenerStopped.await(timeout, unit);
+    }
+
+    private boolean registerRequest(Socket socket) {
+        synchronized (listenerLifecycle) {
+            if (closed || serverSocket.isClosed()) return false;
+            activeRequests.add(socket);
+            return true;
+        }
+    }
+
     private void acceptConnections() {
-        while (!serverSocket.isClosed()) {
-            try {
+        try {
+            while (isOpen()) {
                 Socket socket = serverSocket.accept();
-                if (!client.equals(socket.getInetAddress())) {
-                    Logger.printDebug(() -> "Refusing cast request from " + socket.getInetAddress());
+                if (!CastHandoff.sameHost(client, socket.getInetAddress()) || !registerRequest(socket)) {
                     socket.close();
                     continue;
                 }
-                // A receiver that stops reading does not keep its request thread.
-                socket.setSoTimeout(CLIENT_TIMEOUT_MILLISECONDS);
-                Thread thread = new Thread(() -> serve(socket), "Morphe cast request");
-                thread.setDaemon(true);
-                thread.start();
-            } catch (IOException ex) {
-                if (!serverSocket.isClosed()) {
-                    Logger.printException(() -> "Cast server failure", ex);
+                try {
+                    // A receiver that stops reading does not keep its request thread.
+                    socket.setSoTimeout(CLIENT_TIMEOUT_MILLISECONDS);
+                    Thread thread = new Thread(() -> serve(socket), "Morphe cast request");
+                    thread.setDaemon(true);
+                    thread.start();
+                } catch (IOException | RuntimeException ex) {
+                    activeRequests.remove(socket);
+                    try { socket.close(); } catch (IOException ignored) { }
+                    throw ex;
                 }
-                return;
+            }
+        } catch (IOException | RuntimeException ex) {
+            if (isOpen()) Logger.printException(() -> "Cast server failure", ex);
+        } finally {
+            // A close may wake a blocked accept asynchronously. Publish termination only after
+            // the accept loop has unwound and the listener has really been closed.
+            try {
+                close();
+            } catch (IOException ex) {
+                Logger.printException(() -> "Cast server shutdown failure", ex);
+            } finally {
+                listenerStopped.countDown();
             }
         }
     }
 
     private void serve(Socket socket) {
         try (socket) {
+            if (!isOpen()) return;
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             String requestLine = reader.readLine();
@@ -167,6 +206,7 @@ final class CastStreamServer implements Closeable {
                 }
             }
 
+            if (!isOpen()) return;
             String[] request = requestLine.split(" ");
             OutputStream output = socket.getOutputStream();
             if (request.length < 2) {
@@ -208,6 +248,8 @@ final class CastStreamServer implements Closeable {
         } catch (IOException ex) {
             // The receiver closes connections it no longer needs, such as after seeking.
             Logger.printDebug(() -> "Cast request ended: " + ex.getMessage());
+        } finally {
+            activeRequests.remove(socket);
         }
     }
 
@@ -266,7 +308,22 @@ final class CastStreamServer implements Closeable {
 
     @Override
     public void close() throws IOException {
-        serverSocket.close();
+        Socket[] requests;
+        synchronized (listenerLifecycle) {
+            // Only final session teardown calls close. A transport handoff retains this instance.
+            closed = true;
+            sources.clear();
+            requests = activeRequests.toArray(new Socket[0]);
+        }
+        try {
+            serverSocket.close();
+        } finally {
+            // Closing a socket does not write a Cast command. Revoke pending HTTP requests and
+            // release readers immediately rather than letting them linger until their timeout.
+            for (Socket request : requests) {
+                try { request.close(); } catch (IOException ignored) { }
+            }
+        }
     }
 
     /**
