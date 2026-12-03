@@ -92,6 +92,38 @@ public class CastHandoffTest {
     }
 
     @Test
+    public void announcedEndpointTakesPriorityWithoutExpandingHostOrAttemptBudget() throws Exception {
+        var c = new CastHandoff.Candidates(host(1), 8009, System::nanoTime);
+        assertTrue(c.offer(host(1), 8010));
+        assertFalse(c.offerTransfer(host(2), 8011));
+        assertTrue(c.offerTransfer(host(1), 8011));
+        assertEquals(8011, c.pollPort());
+        assertEquals("TRANSFER_HINT", c.source(8011));
+        assertFalse(c.offerTransfer(host(1), 8011));
+        assertEquals(8009, c.pollPort());
+        assertEquals("ORIGINAL", c.source(8009));
+        assertEquals(8010, c.pollPort());
+        assertEquals("DISCOVERY", c.source(8010));
+        assertEquals(1, c.discoveryOffers());
+    }
+
+    @Test
+    public void freshTransferAfterFailedDiscoveryPermitsOnlyOneBoundedPriorityRetry() throws Exception {
+        var time = new AtomicLong(100);
+        var c = new CastHandoff.Candidates(host(1), 8009, time::get);
+        assertEquals(8009, c.pollPort());
+        assertTrue(c.offer(host(1), 8010));
+        assertEquals(8010, c.pollPort());
+        assertTrue(c.offerTransfer(host(1), 8010));
+        assertEquals(8010, c.pollPort());
+        assertFalse(c.offerTransfer(host(1), 8010));
+        assertTrue(c.offerTransfer(host(1), 8011));
+        assertEquals(8011, c.pollPort());
+        assertFalse(c.offerTransfer(host(1), 8010));
+        assertEquals(-1, c.pollPort());
+    }
+
+    @Test
     public void discoveryAndCancelWakeWaitingWorker() throws Exception {
         var c = new CastHandoff.Candidates(host(1), 8009, System::nanoTime);
         assertEquals(8009, c.awaitPort());

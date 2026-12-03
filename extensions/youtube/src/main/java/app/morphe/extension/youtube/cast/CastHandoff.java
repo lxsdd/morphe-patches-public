@@ -24,7 +24,8 @@ final class CastHandoff {
     /** Fixed diagnostic codes only; never include host, certificate, URL or session identifiers. */
     enum Rejection {
         IDENTITY_MISSING, TLS_PEER_CHANGED, LOCAL_ADDRESS_CHANGED, MEDIA_SERVER_UNAVAILABLE,
-        RECEIVER_STATUS_TIMEOUT, APP_SESSION_MISMATCH, RECEIVER_MOVED_AGAIN, CHANNEL_CLOSED,
+        RECEIVER_STATUS_TIMEOUT, RECEIVER_APP_ABSENT, RECEIVER_APP_OTHER, APP_SESSION_MISMATCH,
+        APP_TRANSPORT_MISSING, AMBIGUOUS_APP, RECEIVER_MOVED_AGAIN, CHANNEL_CLOSED,
         MEDIA_STATUS_TIMEOUT, MEDIA_SESSION_MISMATCH, AMBIGUOUS_MEDIA, CONTENT_MISMATCH,
         MEDIA_NOT_ACTIVE, DEADLINE, IO, INVALID_STATUS, OWNERSHIP_LOST
     }
@@ -40,7 +41,11 @@ final class CastHandoff {
         Rejection reason() { return reason; }
     }
 
-    record Identity(String appSessionId, int mediaSessionId, String contentId) {
+    record Identity(String appSessionId, int mediaSessionId, String contentId, String transportId) {
+        Identity(String appSessionId, int mediaSessionId, String contentId) {
+            this(appSessionId, mediaSessionId, contentId, null);
+        }
+
         boolean valid() {
             return appSessionId != null && !appSessionId.isEmpty() && mediaSessionId > 0
                     && contentId != null && !contentId.isEmpty();
@@ -74,6 +79,8 @@ final class CastHandoff {
         private final long started;
         private final ArrayDeque<Integer> pending = new ArrayDeque<>();
         private final Set<Integer> seen = new HashSet<>();
+        private final Set<Integer> transferPorts = new HashSet<>();
+        private int discoveryOffers;
         private boolean retried;
         private boolean cancelled;
         private int attempts;
@@ -96,9 +103,30 @@ final class CastHandoff {
                 return false;
             }
             pending.add(port);
+            discoveryOffers++;
             notifyAll();
             return true;
         }
+
+        /** A same-host event is only a priority hint, not proof of receiver or media identity. */
+        synchronized boolean offerTransfer(InetAddress address, int port) {
+            if (remainingNanos() <= 0 || !sameHost(host, address) || port < 1 || port > 65535
+                    || (!seen.contains(port) && seen.size() >= MAX_ENDPOINTS)
+                    || !transferPorts.add(port)) return false;
+            // A fresh session-bound event may arrive after an ordinary discovery attempt failed.
+            // Permit one priority retry per announced port, still under the global attempt limit.
+            seen.add(port);
+            pending.remove(port);
+            pending.addFirst(port);
+            notifyAll();
+            return true;
+        }
+
+        synchronized String source(int port) {
+            return transferPorts.contains(port) ? "TRANSFER_HINT" : port == originalPort ? "ORIGINAL" : "DISCOVERY";
+        }
+
+        synchronized int discoveryOffers() { return discoveryOffers; }
 
         synchronized long remainingNanos() {
             long elapsed = clock.getAsLong() - started;

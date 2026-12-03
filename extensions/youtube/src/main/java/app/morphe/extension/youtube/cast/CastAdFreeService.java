@@ -376,6 +376,8 @@ public final class CastAdFreeService extends Service {
         }
         final long started = System.nanoTime();
         Logger.printInfo(() -> "Cast handoff BEGIN server_retained=true");
+        CastTransferHint initialHint = previous.pendingTransfer(expected);
+        if (initialHint != null) candidates.offerTransfer(host, initialHint.port());
         previous.close();
         // Discover only during the bounded verification interval. A discovery record is not proof.
         CastDeviceFinder finder = new CastDeviceFinder(this,
@@ -387,13 +389,16 @@ public final class CastAdFreeService extends Service {
         });
         deadlines.setRemoveOnCancelPolicy(true);
         Utils.runOnMainThread(() -> {
-            if (worker == owner && verifyingHandoff && candidates.remainingNanos() > 0
-                    && CastDeviceFinder.hasLocalNetworkPermission(this)) {
-                try {
-                    finder.start();
-                } catch (RuntimeException ex) {
-                    Logger.printInfo(() -> "Cast handoff discovery unavailable", ex);
-                }
+            if (worker != owner || !verifyingHandoff || candidates.remainingNanos() <= 0) return;
+            if (!CastDeviceFinder.hasLocalNetworkPermission(this)) {
+                Logger.printInfo(() -> "Cast handoff DISCOVERY_UNAVAILABLE reason=PERMISSION");
+                return;
+            }
+            try {
+                finder.start();
+                Logger.printInfo(() -> "Cast handoff DISCOVERY_STARTED");
+            } catch (RuntimeException ex) {
+                Logger.printInfo(() -> "Cast handoff DISCOVERY_UNAVAILABLE reason=START_FAILED");
             }
         });
         int attempts = 0;
@@ -413,6 +418,10 @@ public final class CastAdFreeService extends Service {
                 }
                 long deadline = System.nanoTime() + attempt;
                 attempts++;
+                final int attemptIndex = attempts;
+                final String endpointSource = candidates.source(port);
+                Logger.printInfo(() -> "Cast handoff ATTEMPT index=" + attemptIndex
+                        + " endpoint_source=" + endpointSource + " original_port=" + (port == previous.getRemotePort()));
                 CastConnection candidate = null;
                 boolean adopted = false;
                 try {
@@ -429,6 +438,10 @@ public final class CastAdFreeService extends Service {
                         continue;
                     }
                     JSONObject status = candidate.reattach(expected, deadline, CastAdFreeService::logHandoffRejection);
+                    if (status == null && ownsWorker() && deadline - System.nanoTime() > 0) {
+                        CastTransferHint hint = candidate.pendingTransfer(expected);
+                        if (hint != null) candidates.offerTransfer(host, hint.port());
+                    }
                     synchronized (lifecycleLock) {
                         if (status != null && ownsWorker() && verifyingHandoff && server == retainedServer
                                 && retainedServer.isOpen() && verifyingConnection == candidate
@@ -478,7 +491,9 @@ public final class CastAdFreeService extends Service {
             }
             final int count = attempts;
             final long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-            Logger.printInfo(() -> "Cast handoff NOT_ADOPTED attempts=" + count + " elapsed_ms=" + elapsed);
+            final int discovered = candidates.discoveryOffers();
+            Logger.printInfo(() -> "Cast handoff NOT_ADOPTED attempts=" + count + " elapsed_ms=" + elapsed
+                    + " discovery_candidates=" + discovered);
             return null;
         } finally {
             candidates.cancel();

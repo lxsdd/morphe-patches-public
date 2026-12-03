@@ -92,6 +92,8 @@ final class CastConnection implements Closeable {
     private static final String NAMESPACE_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat";
     private static final String NAMESPACE_RECEIVER = "urn:x-cast:com.google.cast.receiver";
     private static final String NAMESPACE_MEDIA = "urn:x-cast:com.google.cast.media";
+    private boolean multizoneRequested;
+    @Nullable private CastTransferHint transferHint;
 
     private static final String SENDER_ID = "sender-0";
     private static final String RECEIVER_ID = "receiver-0";
@@ -247,7 +249,7 @@ final class CastConnection implements Closeable {
     }
 
     CastHandoff.Identity handoffIdentity() {
-        return new CastHandoff.Identity(sessionId, mediaSessionId, activeContentId);
+        return new CastHandoff.Identity(sessionId, mediaSessionId, activeContentId, transportId);
     }
 
     boolean canControl() {
@@ -312,6 +314,7 @@ final class CastConnection implements Closeable {
     boolean loadAndWait(String url, String contentType, Media media, Listener listener)
             throws IOException, JSONException {
         activeContentId = null;
+        transferHint = null; // No endpoint hint survives an explicit new media load.
         final int loadRequestId = requestId.getAndIncrement();
         // Media loaded into a running receiver app replaces the media of the previous load.
         final int previousSessionId = mediaSessionId;
@@ -506,6 +509,13 @@ final class CastConnection implements Closeable {
 
     private ReadEnd readActive(Listener listener) {
         try {
+            // Read-only platform status request; no membership writes. Other senders' grouping
+            // changes may also be reported to this connection as PLAYBACK_SESSION_UPDATED.
+            if (!multizoneRequested && handoffIdentity().valid()) {
+                multizoneRequested = true;
+                send(RECEIVER_ID, CastTransferHint.NAMESPACE, new JSONObject().put("type", "GET_STATUS")
+                        .put("requestId", requestId.getAndIncrement()));
+            }
             while (!closed && !Thread.currentThread().isInterrupted()) {
                 if (stopReading) {
                     stopReading = false;
@@ -516,6 +526,11 @@ final class CastConnection implements Closeable {
                 pingIfDue();
                 @Nullable CastMessage message = read();
                 if (message == null) {
+                    continue;
+                }
+                if (CastTransferHint.NAMESPACE.equals(message.getNamespace())) {
+                    if (observeTransfer(message, handoffIdentity())
+                            && transferHint.port() != getRemotePort()) return handoffOrEnd();
                     continue;
                 }
                 JSONObject payload = new JSONObject(message.getPayloadUtf8());
@@ -616,6 +631,35 @@ final class CastConnection implements Closeable {
         return matched;
     }
 
+    private boolean observeTransfer(CastMessage message, CastHandoff.Identity expected) {
+        CastTransferHint.Observation observation = CastTransferHint.inspect(message, expected, socket.getInetAddress());
+        if (observation == null) return false;
+        Logger.printInfo(() -> "Cast handoff TRANSFER_COMPARE " + observation.diagnostic());
+        CastTransferHint hint = observation.hint();
+        if (hint == null) return false;
+        transferHint = hint;
+        Logger.printInfo(() -> "Cast handoff TRANSFER_HINT same_host=true app_session_equal=true"
+                + " port_changed=" + (hint.port() != getRemotePort()));
+        return true;
+    }
+
+    /** Briefly drain an event queued behind CLOSE/RECEIVER_STATUS, without writing any command. */
+    @Nullable
+    CastTransferHint pendingTransfer(CastHandoff.Identity expected) {
+        if (transferHint != null && transferHint.port() != getRemotePort()) return transferHint;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+        try {
+            for (int i = 0; i < 16 && !closed && !Thread.currentThread().isInterrupted()
+                    && deadline - System.nanoTime() > 0; i++) {
+                CastMessage message = read();
+                if (message == null) break;
+                observeTransfer(message, expected);
+                if (transferHint != null && transferHint.port() != getRemotePort()) return transferHint;
+            }
+        } catch (IOException | JSONException ignored) { }
+        return null;
+    }
+
     /** Wire seam for original protocol regressions; the real connection uses the same verifier. */
     interface HandoffWire {
         void send(String destination, String namespace, JSONObject payload) throws IOException;
@@ -623,6 +667,8 @@ final class CastConnection implements Closeable {
         int nextRequestId();
         boolean live();
         default void rejected(CastHandoff.Rejection reason) { }
+        default void compared(CastTransferHint.ReceiverComparison comparison) { }
+        default void comparedMedia(CastTransferHint.MediaComparison comparison) { }
     }
 
     private static HandoffProof reject(HandoffWire wire, CastHandoff.Rejection reason) {
@@ -648,7 +694,9 @@ final class CastConnection implements Closeable {
 
             @Override
             public CastMessage read() throws IOException, JSONException {
-                return CastConnection.this.read();
+                CastMessage message = CastConnection.this.read();
+                if (message != null) observeTransfer(message, expected);
+                return message;
             }
 
             @Override
@@ -664,6 +712,16 @@ final class CastConnection implements Closeable {
             @Override
             public void rejected(CastHandoff.Rejection reason) {
                 rejection.accept(reason);
+            }
+
+            @Override
+            public void compared(CastTransferHint.ReceiverComparison comparison) {
+                Logger.printInfo(() -> "Cast handoff RECEIVER_COMPARE " + comparison.diagnostic());
+            }
+
+            @Override
+            public void comparedMedia(CastTransferHint.MediaComparison comparison) {
+                Logger.printInfo(() -> "Cast handoff MEDIA_COMPARE " + comparison.diagnostic());
             }
         }, expected);
         if (proof == null) return null;
@@ -700,8 +758,10 @@ final class CastConnection implements Closeable {
                     || payload.optInt("requestId", -1) != receiverRequest) {
                 continue;
             }
+            CastTransferHint.ReceiverComparison comparison = CastTransferHint.compareReceiver(payload, expected);
+            wire.compared(comparison);
             JSONObject app = matchingApp(payload, expected.appSessionId());
-            if (app == null) return reject(wire, CastHandoff.Rejection.APP_SESSION_MISMATCH);
+            if (app == null) return reject(wire, comparison.rejection());
             transport = app.getString("transportId");
             JSONObject receiverVolume = payload.getJSONObject("status").optJSONObject("volume");
             if (receiverVolume != null) {
@@ -746,6 +806,7 @@ final class CastConnection implements Closeable {
                 continue;
             }
             JSONArray statuses = payload.optJSONArray("status");
+            wire.comparedMedia(CastTransferHint.compareMedia(statuses, expected));
             JSONObject matched = null;
             if (statuses != null) {
                 for (int i = 0; i < statuses.length(); i++) {

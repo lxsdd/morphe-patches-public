@@ -26,6 +26,10 @@ public class CastHandoffProtocolTest {
         int request = 1;
         boolean live = true;
         CastHandoff.Rejection rejection;
+        CastTransferHint.ReceiverComparison comparison;
+        CastTransferHint.MediaComparison mediaComparison;
+        @Override public void compared(CastTransferHint.ReceiverComparison value) { comparison = value; }
+        @Override public void comparedMedia(CastTransferHint.MediaComparison value) { mediaComparison = value; }
         @Override public void rejected(CastHandoff.Rejection reason) { rejection = reason; }
         @Override public void send(String destination, String namespace, JSONObject payload) {
             sent.add(new Sent(destination, namespace, payload.optString("type"), payload.optInt("requestId", 0)));
@@ -83,6 +87,7 @@ public class CastHandoffProtocolTest {
         assertEquals(.4, proof.volume(), .001);
         assertEquals(123, proof.status().optInt("currentTime"));
         assertNull(w.rejection);
+        assertEquals(1, w.mediaComparison.matchingActive());
         assertEquals(List.of(
                 new Sent("receiver-0", CONNECTION, "CONNECT", 0),
                 new Sent("receiver-0", RECEIVER, "GET_STATUS", 1),
@@ -118,6 +123,26 @@ public class CastHandoffProtocolTest {
             Wire w = new Wire();
             receiver(w, apps);
             assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(2, w.sent.size());
+        }
+    }
+
+    @Test
+    public void distinguishesMissingReceiverWrongAppSessionMissingTransportAndAmbiguity() throws Exception {
+        JSONArray[] cases = {new JSONArray(),
+                new JSONArray().put(new JSONObject().put("appId", "OTHER").put("sessionId", "app")),
+                new JSONArray().put(app("other", "new-transport")),
+                new JSONArray().put(app("app", "")),
+                new JSONArray().put(app("app", "first")).put(app("app", "second"))};
+        CastHandoff.Rejection[] reasons = {CastHandoff.Rejection.RECEIVER_APP_ABSENT,
+                CastHandoff.Rejection.RECEIVER_APP_OTHER, CastHandoff.Rejection.APP_SESSION_MISMATCH,
+                CastHandoff.Rejection.APP_TRANSPORT_MISSING, CastHandoff.Rejection.AMBIGUOUS_APP};
+        for (int i = 0; i < cases.length; i++) {
+            Wire w = new Wire();
+            receiver(w, cases[i]);
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(reasons[i], w.rejection);
+            assertNotNull(w.comparison);
             assertEquals(2, w.sent.size());
         }
     }
@@ -207,6 +232,39 @@ public class CastHandoffProtocolTest {
         assertFalse(CastConnection.isSessionClose(frame("transport", "other", CONNECTION, close), "transport"));
         assertFalse(CastConnection.isSessionClose(frame("other", "sender-0", CONNECTION, close), "transport"));
         assertFalse(CastConnection.isSessionClose(frame("receiver-0", "sender-0", MEDIA, close), "transport"));
+    }
+
+    @Test
+    public void movedReceiverWithSameAppSessionAndMediaIsAdoptableButHintAloneNeverProvesIt() throws Exception {
+        var host = java.net.InetAddress.getByAddress(new byte[]{127,0,0,1});
+        var candidates = new CastHandoff.Candidates(host, 8009, System::nanoTime);
+        assertEquals(8009, candidates.pollPort());
+        Wire physical = new Wire();
+        receiver(physical, new JSONArray()); // old physical endpoint no longer owns the application
+        assertNull(CastConnection.verifyExisting(physical, ID));
+        assertEquals(CastHandoff.Rejection.RECEIVER_APP_ABSENT, physical.rejection);
+        JSONObject update = new JSONObject().put("type","PLAYBACK_SESSION_UPDATED").put("sessionEndpoint",
+                new JSONObject().put("deviceId","0123456789abcdef0123456789abcdef")
+                        .put("ipAddress","127.0.0.1").put("port",32001).put("sessionId","app"));
+        var hint = CastTransferHint.parse(frame("receiver-0","*",CastTransferHint.NAMESPACE,update), ID, host);
+        assertNotNull(hint);
+        assertTrue(candidates.offerTransfer(host,hint.port()));
+        assertEquals(32001,candidates.pollPort());
+        for (boolean correct : new boolean[]{true,false}) {
+            Wire successor = new Wire();
+            receiver(successor,new JSONArray().put(app(correct ? "app" : "foreign-app","new-transport")));
+            media(successor,new JSONArray().put(status(7,"synthetic-content","PLAYING")));
+            var proof = CastConnection.verifyExisting(successor,ID);
+            if (correct) {
+                assertNotNull(proof);
+                assertEquals(4,successor.sent.size());
+            } else {
+                assertNull(proof);
+                assertEquals(CastHandoff.Rejection.APP_SESSION_MISMATCH,successor.rejection);
+                assertEquals(2,successor.sent.size());
+            }
+            assertTrue(successor.sent.stream().allMatch(v -> v.type().equals("CONNECT") || v.type().equals("GET_STATUS")));
+        }
     }
 
     @Test
