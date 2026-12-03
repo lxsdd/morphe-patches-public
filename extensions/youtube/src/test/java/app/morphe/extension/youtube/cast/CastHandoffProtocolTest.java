@@ -139,6 +139,42 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void laterReceiverChangeInvalidatesEvenCorrelatedMediaReply() throws Exception {
+        for (JSONArray changed : new JSONArray[]{new JSONArray(),
+                new JSONArray().put(app("app", "moved-again")),
+                new JSONArray().put(app("other", "new-transport"))}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(0, changed)));
+            media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+            assertNull(CastConnection.verifyExisting(w, ID));
+            assertEquals(4, w.sent.size());
+        }
+    }
+
+    @Test
+    public void closeDuringProofRejectsCandidateButUnrelatedCloseDoesNot() throws Exception {
+        for (String source : new String[]{"receiver-0", "new-transport", "unrelated"}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            w.responses.add(frame(source, "sender-0", CONNECTION, new JSONObject().put("type", "CLOSE")));
+            media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+            if (source.equals("unrelated")) assertNotNull(CastConnection.verifyExisting(w, ID));
+            else assertNull(CastConnection.verifyExisting(w, ID));
+        }
+    }
+
+    @Test
+    public void unchangedReceiverUpdateDoesNotInvalidateProof() throws Exception {
+        Wire w = new Wire();
+        JSONArray apps = new JSONArray().put(app("app", "new-transport"));
+        receiver(w, apps);
+        w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(0, apps)));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "BUFFERING")));
+        assertNotNull(CastConnection.verifyExisting(w, ID));
+    }
+
+    @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
         cancelled.live = false;

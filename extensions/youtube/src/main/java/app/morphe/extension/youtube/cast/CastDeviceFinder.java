@@ -21,6 +21,8 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -115,7 +117,10 @@ final class CastDeviceFinder {
 
     private final NsdManager manager;
     private final Consumer<CastDevice> onFound;
-    private final boolean includeAudio;
+    @Nullable private final InetAddress handoffHost;
+    private final CastResolveBatch<String, NsdServiceInfo> handoffBatch = new CastResolveBatch<>(4, 64);
+    private final Map<CastResolveBatch.Ticket<String, NsdServiceInfo>, Runnable> handoffCancels = new HashMap<>();
+    private static final long HANDOFF_RESOLVE_MILLISECONDS = 1500;
     /**
      * Services waiting to be resolved. Older Android versions resolve one service at a time.
      */
@@ -138,8 +143,13 @@ final class CastDeviceFinder {
         public void onServiceFound(NsdServiceInfo service) {
             Utils.runOnMainThread(() -> {
                 if (!stopped) {
-                    pending.add(service);
-                    resolveNext();
+                    if (handoffHost != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        String key = service.getServiceName() + "|" + service.getServiceType() + "|" + service.getNetwork();
+                        if (handoffBatch.offer(key, service)) pumpHandoff();
+                    } else {
+                        pending.add(service);
+                        resolveNext();
+                    }
                 }
             });
         }
@@ -171,14 +181,14 @@ final class CastDeviceFinder {
      * @param onFound Called on the main thread for each device found.
      */
     CastDeviceFinder(Context context, Consumer<CastDevice> onFound) {
-        this(context, onFound, false);
+        this(context, onFound, null);
     }
 
-    /** Audio-capability endpoints are considered only by the bounded handoff verifier. */
-    CastDeviceFinder(Context context, Consumer<CastDevice> onFound, boolean includeAudio) {
+    /** Handoff discovers all capabilities, but only on the already connected host. */
+    CastDeviceFinder(Context context, Consumer<CastDevice> onFound, @Nullable InetAddress handoffHost) {
         manager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         this.onFound = onFound;
-        this.includeAudio = includeAudio;
+        this.handoffHost = handoffHost;
     }
 
     void start() {
@@ -194,6 +204,9 @@ final class CastDeviceFinder {
         }
         stopped = true;
         pending.clear();
+        handoffBatch.stop();
+        for (Runnable cancel : new ArrayList<>(handoffCancels.values())) cancel.run();
+        handoffCancels.clear();
         if (discovering) {
             discovering = false;
             try {
@@ -205,6 +218,75 @@ final class CastDeviceFinder {
         }
         if (cancelResolve != null) {
             cancelResolve.run();
+        }
+    }
+
+    /**
+     * A dead or unrelated speaker must not block discovery of a new virtual receiver port.
+     * Only this bounded recovery scan uses concurrent resolutions. Normal menu discovery is unchanged.
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private void pumpHandoff() {
+        if (stopped) return;
+        CastResolveBatch.Ticket<String, NsdServiceInfo> ticket;
+        while ((ticket = handoffBatch.poll()) != null) resolveHandoff(ticket);
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private void resolveHandoff(CastResolveBatch.Ticket<String, NsdServiceInfo> ticket) {
+        var callback = new NsdManager.ServiceInfoCallback() {
+            private boolean done;
+
+            @Override
+            public void onServiceUpdated(NsdServiceInfo resolved) {
+                if (done || stopped || !handoffBatch.active(ticket)) return;
+                List<InetAddress> addresses = resolved.getHostAddresses();
+                if (addresses.isEmpty()) return;
+                InetAddress host = CastHandoff.findHost(handoffHost, addresses);
+                if (host != null) {
+                    // Keep observing this service until its bounded timeout. A later update
+                    // may advertise a different port on the same host.
+                    emitResolved(resolved, host);
+                } else {
+                    finish(true);
+                }
+            }
+
+            @Override
+            public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
+                finish(false);
+            }
+
+            @Override
+            public void onServiceLost() {
+                finish(true);
+            }
+
+            @Override
+            public void onServiceInfoCallbackUnregistered() {
+                finish(false);
+            }
+
+            void finish(boolean unregister) {
+                if (done) return;
+                done = true;
+                handoffCancels.remove(ticket);
+                if (unregister) {
+                    try {
+                        manager.unregisterServiceInfoCallback(this);
+                    } catch (IllegalArgumentException ex) {
+                        Logger.printDebug(() -> "Cast recovery discovery callback already inactive");
+                    }
+                }
+                if (handoffBatch.finish(ticket) && !stopped) pumpHandoff();
+            }
+        };
+        handoffCancels.put(ticket, () -> callback.finish(true));
+        try {
+            manager.registerServiceInfoCallback(ticket.value(), Utils::runOnMainThread, callback);
+            Utils.runOnMainThreadDelayed(() -> callback.finish(true), HANDOFF_RESOLVE_MILLISECONDS);
+        } catch (RuntimeException ex) {
+            callback.finish(false);
         }
     }
 
@@ -329,14 +411,18 @@ final class CastDeviceFinder {
      */
     private void onResolved(NsdServiceInfo service, @Nullable InetAddress host) {
         resolving = false;
-        if (!stopped && host != null && service.getPort() > 0 && service.getPort() <= 65535
-                && (includeAudio || hasVideoOutput(service))) {
+        if (!stopped && host != null) emitResolved(service, host);
+        resolveNext();
+    }
+
+    private void emitResolved(NsdServiceInfo service, InetAddress host) {
+        if (!stopped && service.getPort() > 0 && service.getPort() <= 65535
+                && (handoffHost != null ? CastHandoff.sameHost(handoffHost, host) : hasVideoOutput(service))) {
             byte[] id = service.getAttributes().get(DEVICE_ID_KEY);
             String advertisedId = CastDiscoveryIdentity.normalize(id == null ? null
                     : new String(id, StandardCharsets.UTF_8));
             onFound.accept(new CastDevice(getName(service), host, service.getPort(), advertisedId));
         }
-        resolveNext();
     }
 
     /**

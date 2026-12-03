@@ -701,11 +701,24 @@ final class CastConnection implements Closeable {
                 .put("requestId", mediaRequest));
         while (wire.live()) {
             CastMessage message = wire.read();
-            if (message == null || !NAMESPACE_MEDIA.equals(message.getNamespace())
-                    || !transport.equals(message.getSourceId())
-                    || !SENDER_ID.equals(message.getDestinationId())) {
+            if (message == null || !forThisSender(message)) continue;
+            // A correlated media reply cannot rescue a proof invalidated by a later receiver
+            // status or CLOSE observed on the very same connection.
+            if (fromReceiver(message)) {
+                JSONObject update = new JSONObject(message.getPayloadUtf8());
+                if ("RECEIVER_STATUS".equals(update.optString("type"))) {
+                    JSONObject app = matchingApp(update, expected.appSessionId());
+                    if (app == null || !transport.equals(app.optString("transportId"))) return null;
+                }
                 continue;
             }
+            if (NAMESPACE_CONNECTION.equals(message.getNamespace())
+                    && (transport.equals(message.getSourceId()) || RECEIVER_ID.equals(message.getSourceId()))) {
+                if ("CLOSE".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) return null;
+                continue;
+            }
+            if (!NAMESPACE_MEDIA.equals(message.getNamespace()) || !transport.equals(message.getSourceId())
+                    || !SENDER_ID.equals(message.getDestinationId())) continue;
             JSONObject payload = new JSONObject(message.getPayloadUtf8());
             if (!"MEDIA_STATUS".equals(payload.optString("type"))
                     || payload.optInt("requestId", -1) != mediaRequest) {
@@ -731,6 +744,10 @@ final class CastConnection implements Closeable {
             return matched != null && wire.live() ? new HandoffProof(transport, volume, matched) : null;
         }
         return null;
+    }
+
+    private static boolean forThisSender(CastMessage message) {
+        return SENDER_ID.equals(message.getDestinationId()) || "*".equals(message.getDestinationId());
     }
 
     private boolean beforeDeadline(long deadlineNanos) {

@@ -77,6 +77,21 @@ public class CastHandoffTest {
     }
 
     @Test
+    public void exactHostAmongAllAddressesAndIpv6Scope() throws Exception {
+        assertEquals(host(1), CastHandoff.findHost(host(1), java.util.List.of(host(2), host(1))));
+        assertNull(CastHandoff.findHost(host(1), java.util.List.of(host(2))));
+        byte[] address = new byte[16];
+        address[0] = (byte) 0xfe; address[1] = (byte) 0x80; address[15] = 1;
+        var a = java.net.Inet6Address.getByAddress(null, address, 1);
+        var b = java.net.Inet6Address.getByAddress(null, address, 2);
+        assertFalse(CastHandoff.sameHost(a, b));
+        assertNull(CastHandoff.findHost(a, java.util.List.of(b)));
+        var c = new CastHandoff.Candidates(a, 8009, System::nanoTime);
+        assertFalse(c.offer(b, 8010));
+        assertTrue(c.offer(a, 8010));
+    }
+
+    @Test
     public void discoveryAndCancelWakeWaitingWorker() throws Exception {
         var c = new CastHandoff.Candidates(host(1), 8009, System::nanoTime);
         assertEquals(8009, c.awaitPort());

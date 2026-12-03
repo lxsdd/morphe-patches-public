@@ -5,6 +5,8 @@
 package app.morphe.extension.youtube.cast;
 
 import java.net.InetAddress;
+import java.net.Inet6Address;
+import java.util.List;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Set;
@@ -32,6 +34,19 @@ final class CastHandoff {
         }
     }
 
+    static boolean sameHost(InetAddress expected, InetAddress actual) {
+        if (expected == null || !expected.equals(actual)) return false;
+        if (expected instanceof Inet6Address a && actual instanceof Inet6Address b) {
+            return a.getScopeId() == b.getScopeId();
+        }
+        return true;
+    }
+
+    static InetAddress findHost(InetAddress expected, List<InetAddress> addresses) {
+        for (InetAddress address : addresses) if (sameHost(expected, address)) return address;
+        return null;
+    }
+
     /** One recovery window for one physical host; no guessed ports or other hosts. */
     static final class Candidates {
         private final InetAddress host;
@@ -57,7 +72,7 @@ final class CastHandoff {
         }
 
         synchronized boolean offer(InetAddress address, int port) {
-            if (remainingNanos() <= 0 || !host.equals(address) || port < 1 || port > 65535
+            if (remainingNanos() <= 0 || !sameHost(host, address) || port < 1 || port > 65535
                     || seen.size() >= MAX_ENDPOINTS || !seen.add(port)) {
                 return false;
             }

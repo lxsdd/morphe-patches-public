@@ -370,7 +370,7 @@ public final class CastAdFreeService extends Service {
         previous.close();
         // Discover only during the bounded verification interval. A discovery record is not proof.
         CastDeviceFinder finder = new CastDeviceFinder(this,
-                device -> candidates.offer(device.host(), device.port()), true);
+                device -> candidates.offer(device.host(), device.port()), host);
         ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1, runnable -> {
             Thread thread = new Thread(runnable, "Morphe cast handoff timeout");
             thread.setDaemon(true);
@@ -409,7 +409,7 @@ public final class CastAdFreeService extends Service {
                         }
                         verifyingConnection = candidate;
                     }
-                    if (!localAddress.equals(candidate.getLocalAddress())) {
+                    if (!CastHandoff.sameHost(localAddress, candidate.getLocalAddress())) {
                         continue;
                     }
                     JSONObject status = candidate.reattach(expected, deadline);
