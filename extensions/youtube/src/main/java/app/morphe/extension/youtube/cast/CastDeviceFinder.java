@@ -13,6 +13,7 @@ import android.content.pm.PackageManager;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -127,6 +128,7 @@ final class CastDeviceFinder {
     private final ArrayDeque<NsdServiceInfo> pending = new ArrayDeque<>();
     private boolean resolving;
     private boolean stopped;
+    private final CastMenuScan menuScan = new CastMenuScan();
     /**
      * If the discovery started, or is starting. The system removes the listener when the discovery fails to
      * start, and stopping it then throws.
@@ -157,19 +159,32 @@ final class CastDeviceFinder {
         @Override
         public void onStartDiscoveryFailed(String serviceType, int errorCode) {
             Logger.printException(() -> "Cast device discovery failed: " + errorCode);
-            Utils.runOnMainThread(() -> discovering = false);
+            Utils.runOnMainThread(() -> {
+                discovering = false;
+                menuScan.incomplete();
+            });
         }
 
         @Override
         public void onDiscoveryStarted(String serviceType) {
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.started(SystemClock.elapsedRealtime());
+            });
         }
 
         @Override
         public void onDiscoveryStopped(String serviceType) {
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.incomplete();
+            });
         }
 
         @Override
         public void onServiceLost(NsdServiceInfo service) {
+            // A changing topology is not a complete scan of the current menu.
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.incomplete();
+            });
         }
 
         @Override
@@ -195,6 +210,12 @@ final class CastDeviceFinder {
         Utils.verifyOnMainThread();
         discovering = true;
         manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+    }
+
+    boolean canPruneMenuRoutes() {
+        Utils.verifyOnMainThread();
+        return handoffHost == null && !stopped && discovering
+                && menuScan.canPrune(SystemClock.elapsedRealtime(), resolving || !pending.isEmpty());
     }
 
     void stop() {
@@ -385,6 +406,7 @@ final class CastDeviceFinder {
     }
 
     private void resolveNextAfterFailure() {
+        menuScan.incomplete();
         resolving = false;
         resolveNext();
     }
@@ -411,7 +433,14 @@ final class CastDeviceFinder {
      */
     private void onResolved(NsdServiceInfo service, @Nullable InetAddress host) {
         resolving = false;
-        if (!stopped && host != null) emitResolved(service, host);
+        if (!stopped) {
+            if (host != null && service.getPort() > 0 && service.getPort() <= 65535) {
+                menuScan.resolved();
+                emitResolved(service, host);
+            } else {
+                menuScan.incomplete();
+            }
+        }
         resolveNext();
     }
 

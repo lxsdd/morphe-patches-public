@@ -149,10 +149,6 @@ public final class CastMenuLounge {
     private static final int STATE_PAUSED = 2;
     private static final int STATE_BUFFERING = 3;
     /**
-     * A scan of at least this long finds every device of the network.
-     */
-    private static final long FULL_SCAN_MILLISECONDS = 10000;
-    /**
      * Key of the discovery request of a media route provider.
      */
     private static final String ACTIVE_SCAN_KEY = "activeScan";
@@ -173,7 +169,6 @@ public final class CastMenuLounge {
      * The lounge device ids of the devices found by the current scan. Used on the main thread.
      */
     private static final Set<String> seenIds = new HashSet<>();
-    private static long finderStartMillis;
     /**
      * How long after the Cast menu closed a session that connects was started by picking its device.
      */
@@ -499,32 +494,53 @@ public final class CastMenuLounge {
         }
         Logger.printDebug(() -> "Finding Cast devices");
         seenIds.clear();
-        finderStartMillis = System.currentTimeMillis();
-        finder = new CastDeviceFinder(context, CastMenuLounge::addScreen);
-        finder.start();
+        CastDeviceFinder next = new CastDeviceFinder(context, CastMenuLounge::addScreen);
+        finder = next;
+        try {
+            next.start();
+        } catch (RuntimeException ex) {
+            finder = null;
+            try {
+                next.stop();
+            } catch (RuntimeException cleanup) {
+                Logger.printException(() -> "Cast discovery cleanup failed", cleanup);
+            }
+            Logger.printException(() -> "Cast discovery start failed", ex);
+        }
     }
 
     /**
-     * Stops finding Cast devices. After a scan long enough to find every device, the screens of the devices
-     * that were not found are removed, such as of a device that is switched off.
+     * Stops finding Cast devices. Expire unseen inactive screens only after a sufficiently long,
+     * successful, drained scan. Keep the existing menu on partial or failed discovery.
      */
     private static void stopFinder() {
         if (finder == null) {
             return;
         }
-        finder.stop();
+        CastDeviceFinder previous = finder;
+        boolean prune = previous.canPruneMenuRoutes();
         finder = null;
-        if (System.currentTimeMillis() - finderStartMillis < FULL_SCAN_MILLISECONDS || screenManager == null) {
+        try {
+            previous.stop();
+        } catch (RuntimeException ex) {
+            Logger.printException(() -> "Cast discovery stop failed", ex);
             return;
         }
+        ScreenManagerInterface manager = screenManager;
+        if (!prune || manager == null) return;
         for (String id : devicesById.keySet()) {
             Object screen = screensById.get(id);
             if (!seenIds.contains(id) && !id.equals(channelDeviceId) && screen != null) {
-                Logger.printDebug(() -> "Removing screen of a device not found: " + id);
-                // The screen is no longer kept once its device is removed.
-                devicesById.remove(id);
-                screensById.remove(id);
-                screenManager.patch_removeScreen(screen);
+                // Remove the keepScreen admission before calling the native removal hook.
+                CastDeviceFinder.CastDevice removed = devicesById.remove(id);
+                if (removed == null) continue;
+                try {
+                    manager.patch_removeScreen(screen);
+                    screensById.remove(id, screen);
+                } catch (RuntimeException ex) {
+                    devicesById.putIfAbsent(id, removed);
+                    Logger.printException(() -> "Cast screen removal failed", ex);
+                }
             }
         }
     }
