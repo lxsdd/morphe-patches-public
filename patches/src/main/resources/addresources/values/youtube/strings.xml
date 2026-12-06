@@ -69,6 +69,12 @@ Second \"item\" text"</string>
     <string name="morphe_cast_ad_free_quality_title">Video quality</string>
     <string name="morphe_cast_ad_free_quality_summary">Highest quality sent to the Cast device. It plays lower qualities when the network is slow</string>
     <string name="morphe_cast_ad_free_stop">Stop casting</string>
+    <string name="morphe_cast_home_assistant_path_title">Home Assistant dashboard path</string>
+    <string name="morphe_cast_home_assistant_path_summary">Optional relative dashboard/view path, for example /dashboard-example/rooms. Do not enter a server URL or credentials. Leave empty to disable.</string>
+    <string name="morphe_cast_home_assistant_open_title">Open Home Assistant</string>
+    <string name="morphe_cast_home_assistant_open_summary">Open the configured dashboard in the companion app. Does not change the Cast session.</string>
+    <string name="morphe_cast_home_assistant_path_invalid">Set a valid relative dashboard/view path in Casting settings first.</string>
+    <string name="morphe_cast_home_assistant_unavailable">Home Assistant companion app could not be opened.</string>
     <string name="morphe_restore_old_cast_behavior_title">Restore old Cast behavior</string>
     <string name="morphe_restore_old_cast_behavior_summary">The Cast session stays connected when selecting a different video or closing the player, so videos keep playing on the TV</string>
 

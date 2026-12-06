@@ -933,6 +933,7 @@ public final class CastAdFreeService extends Service {
                         ? createAction(ACTION_PLAY, str("morphe_cast_ad_free_play"))
                         : createAction(ACTION_PAUSE, str("morphe_cast_ad_free_pause")))
                 .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop")));
+        addDashboardAction(builder);
         CastMediaSession session = mediaSession;
         if (session != null) {
             // The system shows the media controls of the session, with a seek bar.
@@ -941,6 +942,21 @@ public final class CastAdFreeService extends Service {
                     .setShowActionsInCompactView(0, 1));
         }
         getManager().notify(NOTIFICATION_ID, builder.build());
+    }
+
+    /** Optional explicit user navigation. No network request or Cast command is sent here. */
+    private void addDashboardAction(Notification.Builder builder) {
+        try {
+            Intent dashboard = CastDashboardNavigation.intent();
+            if (dashboard == null) return;
+            PendingIntent open = PendingIntent.getActivity(this, 0x4841, dashboard,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(new Notification.Action.Builder(null,
+                    str("morphe_cast_home_assistant_open_title"), open).build());
+        } catch (RuntimeException ex) {
+            // Optional navigation must never break the playback notification or cast worker.
+            Logger.printInfo(() -> "Cast dashboard shortcut unavailable");
+        }
     }
 
     private Notification.Builder createBuilder() {

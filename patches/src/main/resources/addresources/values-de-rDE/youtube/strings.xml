@@ -71,6 +71,12 @@ In Ländern, in denen \"Fragen\" nicht verfügbar ist, werden die Zusammenfassun
   <string name="morphe_cast_ad_free_quality_title">Videoqualität</string>
   <string name="morphe_cast_ad_free_quality_summary">Höchste Qualität wird an das Cast-Gerät gesendet. Bei langsamer Netzwerkverbindung werden niedrigere Qualitäten abgespielt</string>
   <string name="morphe_cast_ad_free_stop">Übertragung stoppen</string>
+  <string name="morphe_cast_home_assistant_path_title">Home-Assistant-Dashboardpfad</string>
+  <string name="morphe_cast_home_assistant_path_summary">Optionaler relativer Dashboard-/Ansichtspfad, zum Beispiel /dashboard-example/rooms. Keine Serveradresse oder Zugangsdaten eingeben. Leer lassen zum Deaktivieren.</string>
+  <string name="morphe_cast_home_assistant_open_title">Home Assistant öffnen</string>
+  <string name="morphe_cast_home_assistant_open_summary">Öffnet das konfigurierte Dashboard in der Companion-App. Ändert die Cast-Sitzung nicht.</string>
+  <string name="morphe_cast_home_assistant_path_invalid">Zuerst einen gültigen relativen Dashboard-/Ansichtspfad in den Cast-Einstellungen hinterlegen.</string>
+  <string name="morphe_cast_home_assistant_unavailable">Die Home-Assistant-Companion-App konnte nicht geöffnet werden.</string>
   <string name="morphe_restore_old_cast_behavior_title">Altes Cast-Verhalten wiederherstellen</string>
   <string name="morphe_restore_old_cast_behavior_summary">Die Cast-Sitzung bleibt verbunden, wenn ein anderes Video ausgewählt oder der Player geschlossen wird, sodass Videos auf dem Fernseher weiter abgespielt werden</string>
   <!-- interaction.channelsearch.channelSearchPatch -->
