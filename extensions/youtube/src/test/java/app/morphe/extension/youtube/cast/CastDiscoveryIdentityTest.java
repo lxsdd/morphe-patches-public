@@ -59,6 +59,38 @@ public class CastDiscoveryIdentityTest {
         assertEquals(moved, routes.get(second));
     }
 
+    @Test public void partialAdvertisementRefreshesOnlyOneExactKnownService() throws Exception {
+        String ep = endpoint(1,8009);
+        var source = new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", "network-a");
+        var known = new CastDiscoveryIdentity.Observation("existing-route", ep, ID, source);
+        assertEquals("existing-route", CastDiscoveryIdentity.knownRouteForPartial(ep, source, java.util.List.of(known)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(endpoint(1,8010), source, java.util.List.of(known)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(endpoint(2,8009), source, java.util.List.of(known)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, null, java.util.List.of(known)));
+        for (var other : java.util.List.of(
+                new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", null),
+                new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", "network-b"),
+                new CastDiscoveryIdentity.Source("other-service", "_googlecast._tcp", "network-a"),
+                new CastDiscoveryIdentity.Source("synthetic-service", "_other._tcp", "network-a"))) {
+            assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, other, java.util.List.of(known)));
+        }
+    }
+
+    @Test public void partialAdvertisementNeverCollapsesAmbiguity() throws Exception {
+        String ep = endpoint(1,8009);
+        var source = new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", "network-a");
+        var known = new CastDiscoveryIdentity.Observation("known-route", ep, ID, source);
+        var competing = new CastDiscoveryIdentity.Observation("competing", ep, OTHER, source);
+        var unknown = new CastDiscoveryIdentity.Observation("unknown", ep, "", source);
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, source, java.util.List.of(unknown)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, source, java.util.List.of(known, competing)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, source, java.util.List.of(competing, known)));
+        assertNull(CastDiscoveryIdentity.knownRouteForPartial(ep, source, java.util.List.of(known, unknown)));
+        var elsewhere = new CastDiscoveryIdentity.Observation("elsewhere", endpoint(1,8010), OTHER, source);
+        assertEquals("known-route", CastDiscoveryIdentity.knownRouteForPartial(ep, source,
+                java.util.List.of(elsewhere, known)));
+    }
+
     @Test public void unknownIdentityRetainsEndpointAndScope() throws Exception {
         Map<String,String> routes = new HashMap<>();
         String first = observe(routes, "", endpoint(1,8009));

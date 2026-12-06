@@ -36,9 +36,14 @@ import app.morphe.extension.shared.Utils;
  */
 final class CastDeviceFinder {
 
-    record CastDevice(String name, InetAddress host, int port, String advertisedId) {
+    record CastDevice(String name, InetAddress host, int port, String advertisedId,
+                      CastDiscoveryIdentity.Source discoverySource) {
+        CastDevice(String name, InetAddress host, int port, String advertisedId) {
+            this(name, host, port, advertisedId, null);
+        }
+
         CastDevice(String name, InetAddress host, int port) {
-            this(name, host, port, "");
+            this(name, host, port, "", null);
         }
 
         String endpointKey() {
@@ -450,7 +455,14 @@ final class CastDeviceFinder {
             byte[] id = service.getAttributes().get(DEVICE_ID_KEY);
             String advertisedId = CastDiscoveryIdentity.normalize(id == null ? null
                     : new String(id, StandardCharsets.UTF_8));
-            onFound.accept(new CastDevice(getName(service), host, service.getPort(), advertisedId));
+            // Android's service network distinguishes identically named services on different links.
+            // Older platforms without that evidence keep the existing conservative route behavior.
+            CastDiscoveryIdentity.Source source = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && handoffHost == null) {
+                source = new CastDiscoveryIdentity.Source(service.getServiceName(),
+                        service.getServiceType(), service.getNetwork());
+            }
+            onFound.accept(new CastDevice(getName(service), host, service.getPort(), advertisedId, source));
         }
     }
 

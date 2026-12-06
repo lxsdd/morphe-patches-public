@@ -18,6 +18,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -557,6 +558,25 @@ public final class CastMenuLounge {
                 return existing == null ? null : existing.endpointKey();
             });
             String deviceId = DEVICE_ID_PREFIX + id;
+            if (CastDiscoveryIdentity.normalize(castDevice.advertisedId()).isEmpty()
+                    && !devicesById.containsKey(deviceId) && castDevice.discoverySource() != null
+                    && castDevice.discoverySource().complete()) {
+                var observations = new ArrayList<CastDiscoveryIdentity.Observation>();
+                for (var entry : devicesById.entrySet()) {
+                    CastDeviceFinder.CastDevice existing = entry.getValue();
+                    if (endpoint.equals(existing.endpointKey())) {
+                        observations.add(new CastDiscoveryIdentity.Observation(entry.getKey(), endpoint,
+                                existing.advertisedId(), existing.discoverySource()));
+                    }
+                }
+                String known = CastDiscoveryIdentity.knownRouteForPartial(endpoint,
+                        castDevice.discoverySource(), observations);
+                if (known != null && screensById.containsKey(known)) {
+                    // A missing TXT id must not replace the proven routing data or existing screen.
+                    seenIds.add(known);
+                    return;
+                }
+            }
             seenIds.add(deviceId);
             CastDeviceFinder.CastDevice previous = devicesById.put(deviceId, castDevice);
             if (screensById.containsKey(deviceId)) {

@@ -34,6 +34,34 @@ final class CastDiscoveryIdentity {
         return key.append("-p").append(port).toString();
     }
 
+    /** Exact DNS-SD service provenance, used only inside the current process. */
+    record Source(String serviceName, String serviceType, Object network) {
+        boolean complete() {
+            return serviceName != null && !serviceName.isEmpty()
+                    && serviceType != null && !serviceType.isEmpty() && network != null;
+        }
+    }
+
+    record Observation(String routeKey, String endpoint, String advertisedId, Source source) { }
+
+    /**
+     * A partial observation may refresh one existing known route only when its exact service,
+     * network and endpoint are still unambiguous. Never infer a different receiver from a name,
+     * overwrite its known identity, or suppress native routes. No source evidence means no alias.
+     */
+    static String knownRouteForPartial(String endpoint, Source source, Iterable<Observation> routes) {
+        if (source == null || !source.complete()) return null;
+        Observation match = null;
+        for (Observation route : routes) {
+            if (!endpoint.equals(route.endpoint())) continue;
+            if (match != null) return null;
+            match = route;
+        }
+        if (match == null || normalize(match.advertisedId()).isEmpty()
+                || !source.equals(match.source())) return null;
+        return match.routeKey();
+    }
+
     /**
      * Keep an existing exact route and never silently rebind an advertised ID to another endpoint.
      * Conflicting observations remain separate until the old route expires in the normal full scan.
