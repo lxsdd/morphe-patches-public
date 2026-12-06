@@ -460,6 +460,25 @@ public final class CastMenuLounge {
         });
     }
 
+    /** Publish only confirmed receiver state on the same active lounge playback. */
+    static void onVolumeStatus(CastVolumeState reported, String expectedVideo, String expectedCpn,
+                               BooleanSupplier current) {
+        CloudChannelInterface expected = channel;
+        if (expected == null || !reported.complete() || !expectedVideo.equals(videoId)
+                || !expectedCpn.equals(cpn)) return;
+        executor.execute(() -> {
+            if (channel != expected || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)
+                    || !current.getAsBoolean()) return;
+            try {
+                sendToApp(expected, "ON_VOLUME_CHANGED", new JSONObject()
+                        .put("volume", String.valueOf(reported.percent()))
+                        .put("muted", String.valueOf(reported.muted())));
+            } catch (JSONException ex) {
+                Logger.printException(() -> "onVolumeStatus failure", ex);
+            }
+        });
+    }
+
     private static void startFinder() {
         if (finder != null || screenManager == null) {
             return;
@@ -591,7 +610,6 @@ public final class CastMenuLounge {
                     .put("capabilities", ""));
             // No queue id: with one, the app edits a queue on YouTube's servers instead of sending setPlaylist.
             sendToApp("LOUNGE_STATUS", new JSONObject().put("devices", devices.toString()));
-            sendToApp("ON_VOLUME_CHANGED", new JSONObject().put("volume", "100").put("muted", "false"));
             if (videoId.isEmpty()) {
                 // Picked without a video, such as on the home feed. The app sends the video that is played next.
                 Logger.printDebug(() -> "Connected to " + found.name() + " without a video");
@@ -646,11 +664,9 @@ public final class CastMenuLounge {
                 }
                 case "SET_VOLUME" -> {
                     String volume = params == null ? null : params.get("volume");
-                    final double level = parseDouble(volume) / 100;
-                    if (!Double.isFinite(level) || level < 0 || level > 1) return;
+                    final double level = CastVolumeState.commandLevel(volume);
+                    if (!CastVolumeState.validLevel(level)) return;
                     CastAdFreeService.command(cpn, CastControlQueue.Kind.VOLUME, connection -> connection.setVolume(level));
-                    sendToApp("ON_VOLUME_CHANGED", new JSONObject()
-                            .put("volume", volume == null ? "100" : volume).put("muted", "false"));
                 }
                 case "STOP_VIDEO", "STOP" -> {
                     Context context = Utils.getContext();

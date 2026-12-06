@@ -50,6 +50,7 @@ final class CastMediaSession {
     private final VolumeProvider volume;
     private final String title;
     private long durationMilliseconds = -1;
+    private volatile boolean volumeKnown;
 
     /**
      * The callbacks are called on the main thread.
@@ -86,7 +87,7 @@ final class CastMediaSession {
 
             @Override
             public void onAdjustVolume(int direction) {
-                setVolume(getCurrentVolume() + direction);
+                if (volumeKnown) setVolume(getCurrentVolume() + direction);
             }
 
             private void setVolume(int steps) {
@@ -138,7 +139,9 @@ final class CastMediaSession {
      * @param level Volume of the Cast device, from 0 to 1.
      */
     void setVolume(double level) {
+        if (!CastVolumeState.validLevel(level)) return;
         volume.setCurrentVolume((int) Math.round(level * VOLUME_STEPS));
+        volumeKnown = true;
     }
 
     void release() {

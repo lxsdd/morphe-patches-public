@@ -72,6 +72,9 @@ final class CastConnection implements Closeable {
          */
         void onMediaStatus(JSONObject status);
 
+        /** Only receiver-reported volume; no optimistic command acknowledgement. */
+        default void onVolumeStatus(CastConnection active) { }
+
         /**
          * Called on the reader thread if the receiver could not play the media.
          */
@@ -142,7 +145,7 @@ final class CastConnection implements Closeable {
     private volatile String activeContentId;
     private volatile boolean commandsSuspended;
     private volatile int mediaSessionId;
-    private volatile double volumeLevel = 1;
+    private volatile CastVolumeState volumeState = CastVolumeState.UNKNOWN;
     private volatile boolean closed;
     /**
      * If {@link #readUntilClosed} or {@link #loadAndWait} returns, to load another video.
@@ -264,7 +267,11 @@ final class CastConnection implements Closeable {
      * Volume of the device, from 0 to 1, as last reported.
      */
     double getVolumeLevel() {
-        return volumeLevel;
+        return volumeState.level();
+    }
+
+    CastVolumeState getVolumeState() {
+        return volumeState;
     }
 
     /**
@@ -393,7 +400,7 @@ final class CastConnection implements Closeable {
                     if (app == null || !app.optString("transportId").equals(expectedTransport)) {
                         throw new IOException("Receiver app changed during load");
                     }
-                    readVolume(payload);
+                    if (readVolume(payload)) listener.onVolumeStatus(this);
                 }
             }
         }
@@ -568,7 +575,7 @@ final class CastConnection implements Closeable {
                         if (app == null || !app.optString("transportId").equals(transportId)) {
                             return handoffOrEnd();
                         }
-                        readVolume(payload);
+                        if (readVolume(payload)) listener.onVolumeStatus(this);
                     }
                     case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
                         if (fromApp(message, NAMESPACE_MEDIA) && activeLoadRequestId >= 0
@@ -676,7 +683,9 @@ final class CastConnection implements Closeable {
         return null;
     }
 
-    record HandoffProof(String transport, double volume, JSONObject status) { }
+    record HandoffProof(String transport, CastVolumeState volumeState, JSONObject status) {
+        double volume() { return volumeState.level(); }
+    }
 
     /**
      * Read-only proof of the already playing media. No LAUNCH, LOAD, STOP, seek or control replay.
@@ -733,7 +742,7 @@ final class CastConnection implements Closeable {
         sessionId = expected.appSessionId();
         mediaSessionId = expected.mediaSessionId();
         activeContentId = expected.contentId();
-        volumeLevel = proof.volume();
+        volumeState = proof.volumeState();
         return proof.status();
     }
 
@@ -747,7 +756,7 @@ final class CastConnection implements Closeable {
         wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "GET_STATUS")
                 .put("requestId", receiverRequest));
         String transport = null;
-        double volume = 1;
+        CastVolumeState volume = CastVolumeState.UNKNOWN;
         while (wire.live()) {
             CastMessage message = wire.read();
             if (message == null || !fromReceiver(message) || !SENDER_ID.equals(message.getDestinationId())) {
@@ -765,7 +774,7 @@ final class CastConnection implements Closeable {
             transport = app.getString("transportId");
             JSONObject receiverVolume = payload.getJSONObject("status").optJSONObject("volume");
             if (receiverVolume != null) {
-                volume = receiverVolume.optDouble("level", volume);
+                volume = volume.update(receiverVolume.opt("level"), receiverVolume.opt("muted"));
             }
             break;
         }
@@ -866,11 +875,13 @@ final class CastConnection implements Closeable {
         return transportId == null;
     }
 
-    private void readVolume(JSONObject receiverStatus) throws JSONException {
+    private boolean readVolume(JSONObject receiverStatus) throws JSONException {
         JSONObject volume = receiverStatus.getJSONObject("status").optJSONObject("volume");
-        if (volume != null && volume.has("level")) {
-            volumeLevel = volume.optDouble("level", volumeLevel);
-        }
+        if (volume == null) return false;
+        CastVolumeState next = volumeState.update(volume.opt("level"), volume.opt("muted"));
+        if (next.equals(volumeState)) return false;
+        volumeState = next;
+        return true;
     }
 
     private void sendMediaCommand(String type, @Nullable Double currentTime) throws IOException, JSONException {

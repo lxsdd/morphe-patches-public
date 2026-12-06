@@ -454,10 +454,7 @@ public final class CastAdFreeService extends Service {
                                 candidate.stopReading();
                             }
                             adopted = true;
-                            CastMediaSession session = mediaSession;
-                            if (session != null) {
-                                session.setVolume(candidate.getVolumeLevel());
-                            }
+                            listener.onVolumeStatus(candidate);
                             listener.onMediaStatus(status);
                             final int count = attempts;
                             final long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
@@ -560,10 +557,10 @@ public final class CastAdFreeService extends Service {
             mediaControlToken = token;
             session = new CastMediaSession(this, streams.title, createControls(owner, token));
             mediaSession = session;
-            session.setVolume(castConnection.getVolumeLevel());
             paused = false;
         }
         CastConnection.Listener listener = createListener(owner, session, token, video, streams.title);
+        listener.onVolumeStatus(castConnection);
         CastConnection.Media media = new CastConnection.Media(streams.title, thumbnailUrl(video.id()),
                 video.startSeconds(), textTracks, captionsTrackId(streams.captionsIndex(captionsVssId)));
 
@@ -625,6 +622,20 @@ public final class CastAdFreeService extends Service {
             @Override
             public void beforeRead(CastConnection active) throws IOException, JSONException {
                 drainCommands(active, owner, token, video.requestToken());
+            }
+
+            @Override
+            public void onVolumeStatus(CastConnection active) {
+                synchronized (lifecycleLock) {
+                    if (worker != owner || mediaSession != expectedSession || mediaControlToken != token
+                            || connection != active || verifyingHandoff || nextVideo.get() != null) return;
+                    CastVolumeState reported = active.getVolumeState();
+                    if (CastVolumeState.validLevel(reported.level())) expectedSession.setVolume(reported.level());
+                    CastMenuLounge.onVolumeStatus(reported, video.id(), video.requestToken(),
+                            () -> worker == owner && mediaSession == expectedSession
+                                    && mediaControlToken == token && connection == active
+                                    && !verifyingHandoff && nextVideo.get() == null);
+                }
             }
 
             @Override

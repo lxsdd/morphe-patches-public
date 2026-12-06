@@ -56,7 +56,7 @@ public class CastHandoffProtocolTest {
     private static JSONObject receiver(int request, JSONArray apps) throws Exception {
         return new JSONObject().put("type", "RECEIVER_STATUS").put("requestId", request)
                 .put("status", new JSONObject().put("applications", apps)
-                        .put("volume", new JSONObject().put("level", .4)));
+                        .put("volume", new JSONObject().put("level", .4).put("muted", true)));
     }
 
     private static JSONObject status(int media, String content, String state) throws Exception {
@@ -85,6 +85,7 @@ public class CastHandoffProtocolTest {
         assertNotNull(proof);
         assertEquals("new-transport", proof.transport());
         assertEquals(.4, proof.volume(), .001);
+        assertEquals(Boolean.TRUE, proof.volumeState().muted());
         assertEquals(123, proof.status().optInt("currentTime"));
         assertNull(w.rejection);
         assertEquals(1, w.mediaComparison.matchingActive());
@@ -93,6 +94,19 @@ public class CastHandoffProtocolTest {
                 new Sent("receiver-0", RECEIVER, "GET_STATUS", 1),
                 new Sent("new-transport", CONNECTION, "CONNECT", 0),
                 new Sent("new-transport", MEDIA, "GET_STATUS", 2)), w.sent);
+    }
+
+    @Test
+    public void reattachmentWithoutReceiverVolumeDoesNotInventIt() throws Exception {
+        Wire w = new Wire();
+        JSONObject reply = receiver(1, new JSONArray().put(app("app", "new-transport")));
+        reply.getJSONObject("status").remove("volume");
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER, reply));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        var proof = CastConnection.verifyExisting(w, ID);
+        assertNotNull(proof);
+        assertEquals(CastVolumeState.UNKNOWN, proof.volumeState());
+        assertEquals(4, w.sent.size());
     }
 
     @Test
