@@ -54,6 +54,20 @@ public class CastControlQueueTest {
         assertNull(q.poll("a"));
     }
 
+    @Test public void peekPreservesOrderAndGenerationFence() {
+        CastControlQueue<String> q = new CastControlQueue<>();
+        q.begin("a");
+        q.offer("a", CastControlQueue.Kind.SEEK, "seek");
+        q.offer("a", CastControlQueue.Kind.VOLUME, "volume");
+        assertEquals("volume", q.peek("a", CastControlQueue.Kind.VOLUME));
+        assertNull(q.peek("stale", CastControlQueue.Kind.VOLUME));
+        assertEquals("seek", q.poll("a"));
+        assertEquals("volume", q.poll("a"));
+        assertNull(q.peek("a", CastControlQueue.Kind.VOLUME));
+        q.clear();
+        assertNull(q.peek("a", CastControlQueue.Kind.VOLUME));
+    }
+
     @Test public void mailboxIsBoundedAndCloseCancelsPendingValues() {
         CastControlQueue<Integer> q = new CastControlQueue<>();
         assertFalse(q.offer("a", CastControlQueue.Kind.SEEK, 1));

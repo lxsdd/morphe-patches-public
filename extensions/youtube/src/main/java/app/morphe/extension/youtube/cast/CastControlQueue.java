@@ -37,6 +37,11 @@ final class CastControlQueue<T> {
         return true;
     }
 
+    /** Read one pending target without consuming it or changing its position in the mailbox. */
+    T peek(String token, Kind kind) {
+        return generation != null && generation.equals(token) ? pending.get(kind) : null;
+    }
+
     T poll(String token) {
         if (generation == null || !generation.equals(token) || pending.isEmpty()) return null;
         var entries = pending.entrySet().iterator();

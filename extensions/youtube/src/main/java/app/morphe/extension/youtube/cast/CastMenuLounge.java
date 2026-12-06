@@ -666,7 +666,7 @@ public final class CastMenuLounge {
                     String volume = params == null ? null : params.get("volume");
                     final double level = CastVolumeState.commandLevel(volume);
                     if (!CastVolumeState.validLevel(level)) return;
-                    CastAdFreeService.command(cpn, CastControlQueue.Kind.VOLUME, connection -> connection.setVolume(level));
+                    CastAdFreeService.setVolume(cpn, level);
                 }
                 case "STOP_VIDEO", "STOP" -> {
                     Context context = Utils.getContext();

@@ -36,13 +36,15 @@ final class CastMediaSession {
         void stop();
 
         void setVolume(double level);
+
+        void adjustVolume(int direction);
     }
 
     private static final String TAG = "MorpheCastAdFree";
     /**
      * Volume steps, like the 5% steps of Cast devices.
      */
-    private static final int VOLUME_STEPS = 20;
+    static final int VOLUME_STEPS = 20;
     private static final long ACTIONS = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
             | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_STOP;
 
@@ -50,7 +52,6 @@ final class CastMediaSession {
     private final VolumeProvider volume;
     private final String title;
     private long durationMilliseconds = -1;
-    private volatile boolean volumeKnown;
 
     /**
      * The callbacks are called on the main thread.
@@ -87,12 +88,11 @@ final class CastMediaSession {
 
             @Override
             public void onAdjustVolume(int direction) {
-                if (volumeKnown) setVolume(getCurrentVolume() + direction);
+                controls.adjustVolume(direction);
             }
 
             private void setVolume(int steps) {
                 final int clamped = Math.max(0, Math.min(VOLUME_STEPS, steps));
-                setCurrentVolume(clamped);
                 controls.setVolume((double) clamped / VOLUME_STEPS);
             }
         };
@@ -141,7 +141,6 @@ final class CastMediaSession {
     void setVolume(double level) {
         if (!CastVolumeState.validLevel(level)) return;
         volume.setCurrentVolume((int) Math.round(level * VOLUME_STEPS));
-        volumeKnown = true;
     }
 
     void release() {

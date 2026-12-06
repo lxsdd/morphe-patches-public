@@ -124,6 +124,13 @@ public final class CastAdFreeService extends Service {
         if (service != null) service.offerCommand(requestToken, kind, command);
     }
 
+    static void setVolume(String requestToken, double level) {
+        if (CastVolumeState.validLevel(level)) {
+            command(requestToken, CastControlQueue.Kind.VOLUME,
+                    new VolumeCommand(CastVolumeIntent.absolute(level)));
+        }
+    }
+
     @Nullable
     private volatile Thread worker;
     private final Object lifecycleLock = new Object();
@@ -715,10 +722,40 @@ public final class CastAdFreeService extends Service {
             @Override
             public void setVolume(double level) {
                 if (Double.isFinite(level) && level >= 0 && level <= 1) {
-                    offerMediaCommand(owner, token, CastControlQueue.Kind.VOLUME, c -> c.setVolume(level));
+                    offerMediaCommand(owner, token, CastControlQueue.Kind.VOLUME,
+                            new VolumeCommand(CastVolumeIntent.absolute(level)));
                 }
             }
+
+            @Override
+            public void adjustVolume(int direction) {
+                offerRelativeVolume(owner, token, direction);
+            }
         };
+    }
+
+    /** Relative commands use the live receiver state, never the Android UI's displayed level. */
+    private void offerRelativeVolume(Thread owner, Object token, int direction) {
+        synchronized (lifecycleLock) {
+            CastConnection active = connection;
+            if (worker != owner || mediaControlToken != token || nextVideo.get() != null
+                    || verifyingHandoff || active == null || !active.hasControllableMedia()) return;
+            Command queued = controls.peek(activeRequestToken, CastControlQueue.Kind.VOLUME);
+            CastVolumeIntent<CastConnection> pending = queued instanceof VolumeCommand volume
+                    ? volume.intent() : null;
+            CastVolumeIntent<CastConnection> intent = CastVolumeIntent.relative(active,
+                    active.getVolumeLevel(), direction, CastMediaSession.VOLUME_STEPS, pending);
+            if (intent != null) {
+                controls.offer(activeRequestToken, CastControlQueue.Kind.VOLUME, new VolumeCommand(intent));
+            }
+        }
+    }
+
+    private record VolumeCommand(CastVolumeIntent<CastConnection> intent) implements Command {
+        @Override
+        public void send(CastConnection active) throws IOException, JSONException {
+            if (intent.appliesTo(active)) active.setVolume(intent.level());
+        }
     }
 
     interface Command {
