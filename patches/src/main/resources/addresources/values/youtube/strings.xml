@@ -71,6 +71,15 @@ Second \"item\" text"</string>
     <string name="morphe_cast_ad_free_stop">Stop casting</string>
     <string name="morphe_cast_home_assistant_path_title">Home Assistant dashboard path</string>
     <string name="morphe_cast_home_assistant_path_summary">Optional relative dashboard/view path, for example /dashboard-example/rooms. Do not enter a server URL or credentials. Leave empty to disable.</string>
+    <string name="morphe_cast_local_observation_title">Morphe Cast status</string>
+    <string name="morphe_cast_local_observation_summary">Show a local diagnostic snapshot without sending a network command.</string>
+    <string name="morphe_cast_local_no_worker">No active local Morphe Cast worker. Native YouTube casting is not observed by this check.</string>
+    <string name="morphe_cast_local_verifying">Morphe is verifying a receiver handoff.</string>
+    <string name="morphe_cast_local_next">A new video is pending.</string>
+    <string name="morphe_cast_local_not_controllable">A local worker exists, but its media connection is not currently marked controllable.</string>
+    <string name="morphe_cast_local_original">Morphe has locally controllable media on the original connection port.</string>
+    <string name="morphe_cast_local_changed">Morphe has locally controllable media on a changed connection port.</string>
+    <string name="morphe_cast_local_observation_limit">Local state only. This does not confirm current receiver availability, group members or audible playback.</string>
     <string name="morphe_cast_home_assistant_open_title">Open Home Assistant</string>
     <string name="morphe_cast_home_assistant_open_summary">Open the configured dashboard in the companion app. Does not change the Cast session.</string>
     <string name="morphe_cast_home_assistant_path_invalid">Set a valid relative dashboard/view path in Casting settings first.</string>

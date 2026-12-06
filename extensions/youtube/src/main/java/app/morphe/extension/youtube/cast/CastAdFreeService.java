@@ -168,6 +168,25 @@ public final class CastAdFreeService extends Service {
         return running;
     }
 
+    /** Snapshot of existing local state, not a receiver query or a fresh proof of playback. */
+    static CastLocalObservation localObservation() {
+        CastAdFreeService service = instance;
+        if (service == null) return CastLocalObservation.NO_WORKER;
+        synchronized (service.lifecycleLock) {
+            if (instance != service) return CastLocalObservation.NO_WORKER;
+            Thread owner = service.worker;
+            CastConnection active = service.connection;
+            CastStreamServer mediaServer = service.server;
+            return CastLocalObservation.classify(
+                    owner != null && owner.isAlive() && !owner.isInterrupted(),
+                    service.verifyingHandoff, service.nextVideo.get() != null,
+                    mediaServer != null && mediaServer.isOpen(),
+                    service.mediaControlToken != null && service.mediaSession != null,
+                    active != null && active.hasControllableMedia(),
+                    service.castPort, active == null ? -1 : active.getRemotePort());
+        }
+    }
+
     static void start(Context context, CastDeviceFinder.CastDevice device, String videoId, double startSeconds,
                       String requestToken) {
         Intent intent = new Intent(context, CastAdFreeService.class)

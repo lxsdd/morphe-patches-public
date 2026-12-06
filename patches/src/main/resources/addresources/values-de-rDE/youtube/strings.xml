@@ -73,6 +73,15 @@ In Ländern, in denen \"Fragen\" nicht verfügbar ist, werden die Zusammenfassun
   <string name="morphe_cast_ad_free_stop">Übertragung stoppen</string>
   <string name="morphe_cast_home_assistant_path_title">Home-Assistant-Dashboardpfad</string>
   <string name="morphe_cast_home_assistant_path_summary">Optionaler relativer Dashboard-/Ansichtspfad, zum Beispiel /dashboard-example/rooms. Keine Serveradresse oder Zugangsdaten eingeben. Leer lassen zum Deaktivieren.</string>
+  <string name="morphe_cast_local_observation_title">Morphe-Cast-Status</string>
+  <string name="morphe_cast_local_observation_summary">Lokalen Diagnosezustand anzeigen, ohne einen Netzwerkbefehl zu senden.</string>
+  <string name="morphe_cast_local_no_worker">Kein aktiver lokaler Morphe-Cast-Worker. Natives YouTube-Casting wird hierbei nicht beobachtet.</string>
+  <string name="morphe_cast_local_verifying">Morphe prüft eine Sitzungsübernahme.</string>
+  <string name="morphe_cast_local_next">Ein neues Video steht an.</string>
+  <string name="morphe_cast_local_not_controllable">Ein lokaler Worker ist vorhanden, aber seine Medienverbindung ist nicht als steuerbar markiert.</string>
+  <string name="morphe_cast_local_original">Morphe hat lokal steuerbare Medien am ursprünglichen Verbindungsport.</string>
+  <string name="morphe_cast_local_changed">Morphe hat lokal steuerbare Medien an einem geänderten Verbindungsport.</string>
+  <string name="morphe_cast_local_observation_limit">Nur lokaler Zustand. Keine Bestätigung der aktuellen Erreichbarkeit, Gruppenmitglieder oder hörbaren Wiedergabe.</string>
   <string name="morphe_cast_home_assistant_open_title">Home Assistant öffnen</string>
   <string name="morphe_cast_home_assistant_open_summary">Öffnet das konfigurierte Dashboard in der Companion-App. Ändert die Cast-Sitzung nicht.</string>
   <string name="morphe_cast_home_assistant_path_invalid">Zuerst einen gültigen relativen Dashboard-/Ansichtspfad in den Cast-Einstellungen hinterlegen.</string>
