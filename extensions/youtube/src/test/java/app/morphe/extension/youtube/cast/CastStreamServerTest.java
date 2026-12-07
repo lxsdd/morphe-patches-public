@@ -37,6 +37,119 @@ public class CastStreamServerTest {
         }
     }
 
+    @Test public void boundedRequestsDoNotEvictReadersAndRecoverAfterSaturation() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        int limit = CastStreamServer.MAX_ACTIVE_REQUESTS;
+        var entered = new java.util.concurrent.CountDownLatch(limit);
+        var proceed = new java.util.concurrent.CountDownLatch(1);
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(limit);
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var generation = server.beginMedia("video0/");
+            server.put(generation, "video0/held", new CastStreamServer.Source() {
+                public long length() { return 1; }
+                public String contentType() { return "video/mp4"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    entered.countDown();
+                    try {
+                        if (!proceed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                            throw new java.io.IOException("Test reader timed out");
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new java.io.IOException(ex);
+                    }
+                    out.write(42);
+                }
+            });
+            server.put(generation, "video0/free", CastStreamServer.bytes(new byte[]{7}, "video/mp4"));
+            assertTrue(server.markAttempted(generation));
+            server.confirmMedia(generation);
+            server.finishPreparation(generation);
+            var results = new java.util.ArrayList<java.util.concurrent.Future<byte[]>>();
+            for (int i = 0; i < limit; i++)
+                results.add(executor.submit(() -> read(server.getUrl("video0/held"), null, 200)));
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            URI uri = URI.create(server.getUrl("video0/free"));
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+                socket.setSoTimeout(2000);
+                try {
+                    assertEquals(-1, socket.getInputStream().read());
+                } catch (java.net.SocketException expected) { }
+            }
+            assertTrue(server.isOpen());
+            proceed.countDown();
+            for (var result : results)
+                assertArrayEquals(new byte[]{42}, result.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+            for (;;) {
+                try {
+                    assertArrayEquals(new byte[]{7}, read(server.getUrl("video0/free"), null, 200));
+                    break;
+                } catch (java.net.SocketException | AssertionError ex) {
+                    if (System.nanoTime() >= deadline) throw ex;
+                    Thread.sleep(5);
+                }
+            }
+        } finally {
+            proceed.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private static void rejectedHeader(String url, String request) throws Exception {
+        URI uri = URI.create(url);
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+            socket.setSoTimeout(2000);
+            try {
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().flush();
+                assertEquals(-1, socket.getInputStream().read());
+            } catch (java.net.SocketException expected) { }
+        }
+    }
+
+    @Test public void malformedAndOversizedHeadersNeverReachSource() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var generation = server.beginMedia("video0/");
+            server.put(generation, "video0/media", CastStreamServer.bytes(new byte[]{3}, "video/mp4"));
+            assertTrue(server.markAttempted(generation));
+            server.finishPreparation(generation);
+            String url = server.getUrl("video0/media");
+            String start = "GET " + URI.create(url).getRawPath() + " HTTP/1.1\r\n";
+            rejectedHeader(url, start + "X: " + "x".repeat(9000) + "\r\n\r\n");
+            rejectedHeader(url, start + ("X: " + "x".repeat(7000) + "\r\n").repeat(5) + "\r\n");
+            rejectedHeader(url, start + "X: a\r\n".repeat(100) + "\r\n");
+            assertArrayEquals(new byte[]{3}, read(url, null, 200));
+            assertTrue(server.isOpen());
+        }
+    }
+
+    @Test public void zeroProgressUpstreamFailsWithoutRetryingForever() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var generation = server.beginMedia("video0/");
+            var attempts = new java.util.concurrent.atomic.AtomicInteger();
+            server.put(generation, "video0/empty", new CastStreamServer.Source() {
+                public long length() { return 4; }
+                public String contentType() { return "video/mp4"; }
+                public void write(java.io.OutputStream out, long start, long count) { attempts.incrementAndGet(); }
+            });
+            server.put(generation, "video0/full", CastStreamServer.bytes(new byte[]{1,2,3,4}, "video/mp4"));
+            assertTrue(server.markAttempted(generation));
+            server.finishPreparation(generation);
+            var output = new java.io.ByteArrayOutputStream();
+            CastStreamServer.copyUpstream(server.getUrl("video0/full"), "synthetic", 1, 2, output, null);
+            assertArrayEquals(new byte[]{2,3}, output.toByteArray());
+            try {
+                CastStreamServer.copyUpstream(server.getUrl("video0/empty"), "synthetic", 0, 4, output, null);
+                fail("Empty upstream response accepted");
+            } catch (java.io.IOException expected) { }
+            assertEquals(1, attempts.get());
+        }
+    }
+
     @Test public void stableUrlServesFreshConnectionsAndRangesUntilExplicitClose() throws Exception {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         byte[] source = {1,2,3,4,5};

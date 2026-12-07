@@ -71,6 +71,9 @@ final class CastStreamServer implements Closeable {
      */
     private static final byte[] EMPTY_VTT = "WEBVTT\n\n".getBytes(StandardCharsets.UTF_8);
     private static final int MAX_HEADER_LINES = 100;
+    private static final int MAX_HEADER_LINE_CHARS = 8192;
+    private static final int MAX_HEADER_CHARS = 32768;
+    static final int MAX_ACTIVE_REQUESTS = 16;
     private static final int UPSTREAM_TIMEOUT_MILLISECONDS = 20_000;
     private static final int CLIENT_TIMEOUT_MILLISECONDS = 60_000;
     private static final int BACKLOG = 50;
@@ -264,9 +267,9 @@ final class CastStreamServer implements Closeable {
 
     private boolean registerRequest(Socket socket) {
         synchronized (listenerLifecycle) {
-            if (closed || serverSocket.isClosed()) return false;
-            activeRequests.add(socket);
-            return true;
+            if (closed || serverSocket.isClosed()
+                    || activeRequests.size() >= MAX_ACTIVE_REQUESTS) return false;
+            return activeRequests.add(socket);
         }
     }
 
@@ -275,7 +278,8 @@ final class CastStreamServer implements Closeable {
             while (isOpen()) {
                 Socket socket = serverSocket.accept();
                 if (!CastHandoff.sameHost(client, socket.getInetAddress()) || !registerRequest(socket)) {
-                    socket.close();
+                    // Do not queue excess sockets, block the listener on a reply, or evict active readers.
+                    try { socket.close(); } catch (IOException ignored) { }
                     continue;
                 }
                 try {
@@ -287,7 +291,7 @@ final class CastStreamServer implements Closeable {
                 } catch (IOException | RuntimeException ex) {
                     activeRequests.remove(socket);
                     try { socket.close(); } catch (IOException ignored) { }
-                    throw ex;
+                    if (isOpen()) Logger.printInfo(() -> "Cast request setup failed");
                 }
             }
         } catch (IOException | RuntimeException ex) {
@@ -305,20 +309,43 @@ final class CastStreamServer implements Closeable {
         }
     }
 
+    /** Bound request memory before a complete line has been received. */
+    @Nullable
+    private static String readHeaderLine(BufferedReader reader) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (;;) {
+            int value = reader.read();
+            if (value == -1) return null;
+            if (value == '\n') {
+                int length = line.length();
+                if (length > 0 && line.charAt(length - 1) == '\r') line.setLength(length - 1);
+                return line.toString();
+            }
+            if (line.length() >= MAX_HEADER_LINE_CHARS) throw new IOException("Cast HTTP header line too long");
+            line.append((char) value);
+        }
+    }
+
     private void serve(Socket socket) {
         SourceLease lease = null;
         try (socket) {
             if (!isOpen()) return;
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
-            String requestLine = reader.readLine();
+            String requestLine = readHeaderLine(reader);
             if (requestLine == null) {
                 return;
             }
             String range = null;
+            int headerChars = requestLine.length();
+            boolean complete = false;
             for (int i = 0; i < MAX_HEADER_LINES; i++) {
-                String line = reader.readLine();
-                if (line == null || line.isEmpty()) {
+                String line = readHeaderLine(reader);
+                if (line == null) return;
+                headerChars += line.length() + 2;
+                if (headerChars > MAX_HEADER_CHARS) return;
+                if (line.isEmpty()) {
+                    complete = true;
                     break;
                 }
                 if (line.toLowerCase(Locale.US).startsWith("range:")) {
@@ -326,7 +353,7 @@ final class CastStreamServer implements Closeable {
                 }
             }
 
-            if (!isOpen()) return;
+            if (!complete || !isOpen()) return;
             String[] request = requestLine.split(" ");
             OutputStream output = socket.getOutputStream();
             if (request.length < 2) {
@@ -607,6 +634,7 @@ final class CastStreamServer implements Closeable {
         long position = start;
         final long end = start + count;
         while (position < end) {
+            final long chunkStart = position;
             final long chunkEnd = Math.min(end, position + UPSTREAM_CHUNK_BYTES);
             HttpURLConnection connection = openUpstream(url, userAgent, position, chunkEnd - 1);
             try (InputStream input = connection.getInputStream()) {
@@ -622,6 +650,7 @@ final class CastStreamServer implements Closeable {
             } finally {
                 connection.disconnect();
             }
+            if (position == chunkStart) throw new IOException("Upstream stream made no progress");
         }
     }
 
