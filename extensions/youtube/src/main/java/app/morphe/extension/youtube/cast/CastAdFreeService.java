@@ -18,6 +18,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -205,24 +206,41 @@ public final class CastAdFreeService extends Service {
         instance = this;
         try {
             String action = intent == null ? null : intent.getAction();
+            String token = intent == null ? null : intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
             if (ACTION_START.equals(action)) {
-                startCast(intent);
-            } else if (ACTION_PLAY.equals(action) || ACTION_PAUSE.equals(action)) {
-                setPaused(ACTION_PAUSE.equals(action));
-            } else if (ACTION_STOP.equals(action)) {
-                String token = intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
-                synchronized (lifecycleLock) {
-                    if (token != null && !token.equals(controls.generation())) return START_NOT_STICKY;
+                String video = intent.getStringExtra(EXTRA_VIDEO_ID);
+                if (CastMenuLounge.requestsPlayback(video, token)) {
+                    startCast(intent);
+                } else {
+                    stopIfIdle(startId);
                 }
-                stopCast(true);
+            } else if (ACTION_PLAY.equals(action) || ACTION_PAUSE.equals(action)) {
+                if (!setPaused(token, ACTION_PAUSE.equals(action))) stopIfIdle(startId);
+            } else if (ACTION_STOP.equals(action)) {
+                // Both MediaStyle actions and explicit lounge stops carry the exact playback token.
+                boolean accepted;
+                synchronized (lifecycleLock) {
+                    accepted = worker != null && controls.matches(token);
+                }
+                if (accepted) stopCast(true);
+                else stopIfIdle(startId);
             } else {
-                stopCast(false);
+                // A stale or unknown start must never end another user's active playback.
+                stopIfIdle(startId);
             }
         } catch (Exception ex) {
             Logger.printException(() -> "onStartCommand failure", ex);
             stopCast(false);
         }
         return START_NOT_STICKY;
+    }
+
+    /** Only the service main thread handles starts and stops. Do not retain an idle stale start. */
+    private void stopIfIdle(int startId) {
+        synchronized (lifecycleLock) {
+            if (worker != null) return;
+        }
+        stopSelf(startId);
     }
 
     private void startCast(Intent intent) throws UnknownHostException {
@@ -256,7 +274,7 @@ public final class CastAdFreeService extends Service {
         castHost = host;
         castPort = port;
 
-        Notification notification = buildProgressNotification(0);
+        Notification notification = buildProgressNotification(0, requestToken);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         } else {
@@ -618,7 +636,10 @@ public final class CastAdFreeService extends Service {
                     file = CastMediaFile.create(streams, videoStream, audio,
                             cacheFolder, fraction -> {
                                 synchronized (lifecycleLock) {
-                                    if (ownsWorker() && mediaSession == session) showProgress(fraction);
+                                    if (ownsWorker() && mediaSession == session
+                                            && controls.matches(video.requestToken()) && nextVideo.get() == null) {
+                                        showProgress(fraction, video.requestToken());
+                                    }
                                 }
                             }, () -> !ownsWorker() || nextVideo.get() != null);
                 } catch (CastMediaFile.CancelledException ex) {
@@ -637,7 +658,9 @@ public final class CastAdFreeService extends Service {
             if (!ownsWorker() || mediaSession != session) {
                 return null;
             }
-            showPlaybackNotification(streams.title);
+            if (controls.matches(video.requestToken()) && nextVideo.get() == null) {
+                showPlaybackNotification(streams.title, video.requestToken());
+            }
         }
         return listener;
     }
@@ -682,7 +705,7 @@ public final class CastAdFreeService extends Service {
                     if (started && state.equals("IDLE") && status.has("idleReason")) {
                         final String idleReason = status.optString("idleReason");
                         // A session of the Cast menu stays connected, so the app can cast the next video.
-                        if (idleReason.equals("FINISHED") && CastMenuLounge.isConnected()) {
+                        if (idleReason.equals("FINISHED") && CastMenuLounge.requestsPlaybackToken(video.requestToken())) {
                             Logger.printDebug(() -> "Video finished, waiting for the next video");
                             started = false;
                             return;
@@ -698,7 +721,9 @@ public final class CastAdFreeService extends Service {
                     final boolean nowPaused = state.equals("PAUSED");
                     if (started && nowPaused != paused) {
                         paused = nowPaused;
-                        showPlaybackNotification(title);
+                        if (controls.matches(video.requestToken()) && nextVideo.get() == null) {
+                            showPlaybackNotification(title, video.requestToken());
+                        }
                     }
                 }
             }
@@ -737,7 +762,13 @@ public final class CastAdFreeService extends Service {
 
             @Override
             public void stop() {
-                if (worker == owner && mediaControlToken == token) stopCast(true);
+                // The MediaSession callback runs on the main thread, like onStartCommand.
+                boolean accepted;
+                synchronized (lifecycleLock) {
+                    accepted = worker == owner && mediaControlToken == token && nextVideo.get() == null
+                            && controls.matches(activeRequestToken);
+                }
+                if (accepted) stopCast(true);
             }
 
             @Override
@@ -816,12 +847,11 @@ public final class CastAdFreeService extends Service {
         }
     }
 
-    private void setPaused(boolean pause) {
+    private boolean setPaused(String token, boolean pause) {
         synchronized (lifecycleLock) {
-            if (worker != null && mediaControlToken != null && nextVideo.get() == null) {
-                controls.offer(activeRequestToken, CastControlQueue.Kind.PLAYBACK,
-                        pause ? CastConnection::pause : CastConnection::play);
-            }
+            // The existing bounded mailbox also accepts intent during preparation and handoff.
+            return worker != null && controls.offer(token, CastControlQueue.Kind.PLAYBACK,
+                    pause ? CastConnection::pause : CastConnection::play);
         }
     }
 
@@ -932,32 +962,32 @@ public final class CastAdFreeService extends Service {
     // The app declares the notification permission. Without it the notification is not shown,
     // and the cast still works.
     @SuppressLint("NotificationPermission")
-    private void showProgress(float fraction) {
+    private void showProgress(float fraction, String token) {
         final int progress = (int) (fraction * PROGRESS_MAX);
         if (progress == lastProgress) {
             return;
         }
         lastProgress = progress;
-        getManager().notify(NOTIFICATION_ID, buildProgressNotification(progress));
+        getManager().notify(NOTIFICATION_ID, buildProgressNotification(progress, token));
     }
 
-    private Notification buildProgressNotification(int progress) {
+    private Notification buildProgressNotification(int progress, String token) {
         return createBuilder()
                 .setContentTitle(str("morphe_cast_ad_free_preparing", deviceName))
                 .setProgress(PROGRESS_MAX, progress, progress <= 0)
-                .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop")))
+                .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop"), token))
                 .build();
     }
 
     @SuppressLint("NotificationPermission")
-    private void showPlaybackNotification(String title) {
+    private void showPlaybackNotification(String title, String token) {
         Notification.Builder builder = createBuilder()
                 .setContentTitle(title)
                 .setContentText(str("morphe_cast_ad_free_casting", deviceName))
                 .addAction(paused
-                        ? createAction(ACTION_PLAY, str("morphe_cast_ad_free_play"))
-                        : createAction(ACTION_PAUSE, str("morphe_cast_ad_free_pause")))
-                .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop")));
+                        ? createAction(ACTION_PLAY, str("morphe_cast_ad_free_play"), token)
+                        : createAction(ACTION_PAUSE, str("morphe_cast_ad_free_pause"), token))
+                .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop"), token));
         addDashboardAction(builder);
         CastMediaSession session = mediaSession;
         if (session != null) {
@@ -992,10 +1022,13 @@ public final class CastAdFreeService extends Service {
                 .setOnlyAlertOnce(true);
     }
 
-    private Notification.Action createAction(String action, String title) {
-        PendingIntent intent = PendingIntent.getService(this, action.hashCode(),
-                new Intent(this, CastAdFreeService.class).setAction(action),
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    private Notification.Action createAction(String action, String title, String token) {
+        // PendingIntent identity ignores extras. Distinct data prevents Android from updating
+        // the authority of an old notification when the next playback uses the same action.
+        Intent command = new Intent(this, CastAdFreeService.class).setAction(action)
+                .setData(Uri.fromParts("morphe-cast-control", token, null))
+                .putExtra(EXTRA_PLAYBACK_TOKEN, token);
+        PendingIntent intent = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Action.Builder(null, title, intent).build();
     }
 

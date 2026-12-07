@@ -68,6 +68,26 @@ public class CastControlQueueTest {
         assertNull(q.peek("a", CastControlQueue.Kind.VOLUME));
     }
 
+    @Test public void androidActionsRequireExactCurrentGenerationEvenDuringPreparation() {
+        CastControlQueue<String> q = new CastControlQueue<>();
+        assertFalse(q.matches(null));
+        assertFalse(q.matches(""));
+        q.begin("old-notification");
+        assertTrue(q.matches("old-notification"));
+        assertTrue(q.offer("old-notification", CastControlQueue.Kind.PLAYBACK, "pause-during-load"));
+        assertFalse(q.begin("old-notification"));
+        assertEquals("pause-during-load", q.poll("old-notification"));
+        q.begin("new-notification");
+        assertFalse(q.matches(null));
+        assertFalse(q.matches("old-notification"));
+        assertFalse(q.offer("old-notification", CastControlQueue.Kind.PLAYBACK, "stale"));
+        assertTrue(q.matches("new-notification"));
+        assertTrue(q.offer("new-notification", CastControlQueue.Kind.PLAYBACK, "play"));
+        assertEquals("play", q.poll("new-notification"));
+        q.clear();
+        assertFalse(q.matches("new-notification"));
+    }
+
     @Test public void mailboxIsBoundedAndCloseCancelsPendingValues() {
         CastControlQueue<Integer> q = new CastControlQueue<>();
         assertFalse(q.offer("a", CastControlQueue.Kind.SEEK, 1));

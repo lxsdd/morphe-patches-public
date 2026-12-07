@@ -62,6 +62,32 @@ public class CastLoungeSessionsTest {
         assertFalse(binding.matches("video", null));
     }
 
+    @Test public void serviceDeliveryRechecksCurrentBindingAndPlayback() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        assertFalse(sessions.requests("video", "a"));
+        var old = sessions.bind(new Object(), "synthetic-route-a");
+        old.videoId = "video";
+        old.cpn = "a";
+        assertTrue(sessions.requests("video", "a"));
+        assertTrue(sessions.requestsToken("a"));
+        assertFalse(sessions.requests(null, "a"));
+        assertFalse(sessions.requestsToken(null));
+        old.cpn = "b";
+        assertFalse(sessions.requests("video", "a"));
+        assertFalse(sessions.requestsToken("a"));
+        assertTrue(sessions.requests("video", "b"));
+        var replacement = sessions.bind(new Object(), "synthetic-route-b");
+        replacement.videoId = "video";
+        replacement.cpn = "c";
+        assertFalse(sessions.requests("video", "b"));
+        assertFalse(sessions.requestsToken("b"));
+        assertTrue(sessions.requests("video", "c"));
+        assertFalse(sessions.requests("other", "c"));
+        assertTrue(sessions.clear(replacement));
+        assertFalse(sessions.requestsToken("c"));
+        assertFalse(sessions.requests("video", "c"));
+    }
+
     @Test public void malformedSeekDoesNotBecomeAZeroSeek() {
         for (String invalid : new String[]{null, "", " ", "bad", "-1", "NaN", "Infinity", "-Infinity"}) {
             assertTrue(Double.isNaN(CastLoungeSessions.position(invalid, Double.NaN)));

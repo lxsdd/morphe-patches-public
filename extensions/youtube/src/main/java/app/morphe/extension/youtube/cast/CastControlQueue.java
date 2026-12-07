@@ -27,8 +27,13 @@ final class CastControlQueue<T> {
         return true;
     }
 
+    /** Unscoped or stale Android actions have no authority over the active playback. */
+    boolean matches(String token) {
+        return generation != null && generation.equals(token);
+    }
+
     boolean offer(String token, Kind kind, T value) {
-        if (generation == null || !generation.equals(token)) return false;
+        if (!matches(token)) return false;
         Objects.requireNonNull(kind);
         Objects.requireNonNull(value);
         // Preserve the relative order of the latest surviving intentions across kinds.
@@ -39,11 +44,11 @@ final class CastControlQueue<T> {
 
     /** Read one pending target without consuming it or changing its position in the mailbox. */
     T peek(String token, Kind kind) {
-        return generation != null && generation.equals(token) ? pending.get(kind) : null;
+        return matches(token) ? pending.get(kind) : null;
     }
 
     T poll(String token) {
-        if (generation == null || !generation.equals(token) || pending.isEmpty()) return null;
+        if (!matches(token) || pending.isEmpty()) return null;
         var entries = pending.entrySet().iterator();
         T value = entries.next().getValue();
         entries.remove();

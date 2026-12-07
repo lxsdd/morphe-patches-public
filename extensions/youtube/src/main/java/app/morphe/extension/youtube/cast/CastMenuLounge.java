@@ -439,6 +439,14 @@ public final class CastMenuLounge {
         });
     }
 
+    static boolean requestsPlayback(String video, String token) {
+        return sessions.requests(video, token);
+    }
+
+    static boolean requestsPlaybackToken(String token) {
+        return sessions.requestsToken(token);
+    }
+
     /** Read the latest preference for this exact playback, including before service startup. */
     static String captionsFor(String token) {
         return sessions.captionsFor(token);

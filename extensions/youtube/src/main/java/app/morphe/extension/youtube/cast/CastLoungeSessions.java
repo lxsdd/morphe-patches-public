@@ -63,6 +63,20 @@ final class CastLoungeSessions<C, D> {
         return owns(active) && token.equals(active.cpn) ? captions : "";
     }
 
+    /** The service must re-check the currently requested playback when Android delivers START. */
+    boolean requests(String video, String token) {
+        Session<C, D> active = current;
+        return active != null && active.matches(video, token) && owns(active)
+                && active.matches(video, token);
+    }
+
+    /** Keep a finished receiver alive for the next video only within its actual binding. */
+    boolean requestsToken(String token) {
+        Session<C, D> active = current;
+        return token != null && !token.isEmpty() && active != null
+                && token.equals(active.cpn) && owns(active) && token.equals(active.cpn);
+    }
+
     boolean owns(Session<C, D> binding) {
         return binding != null && current == binding;
     }
