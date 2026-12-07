@@ -349,6 +349,28 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void activeStatusRequiresOwnTransportAndUnambiguousEstablishedSession() throws Exception {
+        JSONObject playing = status(7, "synthetic-content", "PLAYING");
+        JSONObject foreign = status(8, "foreign-content", "IDLE");
+        JSONObject payload = media(0, new JSONArray().put(foreign).put(playing));
+        assertTrue(CastConnection.fromTransport(frame("transport", "*", MEDIA, payload), MEDIA, "transport"));
+        assertTrue(CastConnection.fromTransport(frame("transport", "sender-0", MEDIA, payload), MEDIA, "transport"));
+        assertFalse(CastConnection.fromTransport(frame("transport", "other", MEDIA, payload), MEDIA, "transport"));
+        assertFalse(CastConnection.fromTransport(frame("old-transport", "*", MEDIA, payload), MEDIA, "transport"));
+        assertFalse(CastConnection.fromTransport(frame("transport", "*", RECEIVER, payload), MEDIA, "transport"));
+        assertSame(playing, CastConnection.activeMediaStatus(payload, 7));
+        assertNull(CastConnection.activeMediaStatus(payload, 0));
+        assertNull(CastConnection.activeMediaStatus(payload, 9));
+        assertNull(CastConnection.activeMediaStatus(media(0, new JSONArray().put(playing)
+                .put(status(7, "synthetic-content", "IDLE").put("idleReason", "FINISHED"))), 7));
+        assertNull(CastConnection.activeMediaStatus(media(0, new JSONArray().put(playing).put(playing)), 7));
+        assertNull(CastConnection.activeMediaStatus(new JSONObject().put("type", "OTHER")
+                .put("status", new JSONArray().put(playing)), 7));
+        JSONObject partial = new JSONObject().put("mediaSessionId", 7).put("playerState", "PAUSED");
+        assertSame(partial, CastConnection.activeMediaStatus(media(0, new JSONArray().put(partial)), 7));
+    }
+
+    @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
         cancelled.live = false;

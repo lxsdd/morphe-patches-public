@@ -603,26 +603,18 @@ final class CastConnection implements Closeable {
                         if (!fromApp(message, NAMESPACE_MEDIA)) {
                             continue;
                         }
-                        JSONArray statuses = payload.optJSONArray("status");
-                        if (statuses != null) {
-                            for (int i = 0; i < statuses.length(); i++) {
-                                JSONObject status = statuses.getJSONObject(i);
-                                if (status.optInt("mediaSessionId", -1) != mediaSessionId) {
-                                    continue;
-                                }
-                                JSONObject media = status.optJSONObject("media");
-                                if (activeContentId != null && media != null && media.has("contentId")
-                                        && !media.optString("contentId").equals(activeContentId)) {
-                                    commandsSuspended = true;
-                                    return ReadEnd.TERMINAL;
-                                }
-                                if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
-                                    activeContentId = null; // Confirmed terminal media must not be reattached.
-                                }
-                                listener.onMediaStatus(status);
-                                break;
-                            }
+                        JSONObject status = activeMediaStatus(payload, mediaSessionId);
+                        if (status == null) continue;
+                        JSONObject media = status.optJSONObject("media");
+                        if (activeContentId != null && media != null && media.has("contentId")
+                                && !media.optString("contentId").equals(activeContentId)) {
+                            commandsSuspended = true;
+                            return ReadEnd.TERMINAL;
                         }
+                        if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
+                            activeContentId = null; // Confirmed terminal media must not be reattached.
+                        }
+                        listener.onMediaStatus(status);
                     }
                     case "RECEIVER_STATUS" -> {
                         if (!fromReceiver(message)) {
@@ -635,8 +627,8 @@ final class CastConnection implements Closeable {
                         if (readVolume(payload)) listener.onVolumeStatus(this);
                     }
                     case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
-                        if (fromApp(message, NAMESPACE_MEDIA) && activeLoadRequestId >= 0
-                                && payload.optInt("requestId", -1) == activeLoadRequestId) {
+                        if (fromApp(message, NAMESPACE_MEDIA) && SENDER_ID.equals(message.getDestinationId())
+                                && activeLoadRequestId >= 0 && payload.optInt("requestId", -1) == activeLoadRequestId) {
                             listener.onLoadFailed();
                             return ReadEnd.TERMINAL;
                         }
@@ -663,12 +655,33 @@ final class CastConnection implements Closeable {
                 && (RECEIVER_ID.equals(message.getSourceId()) || message.getSourceId().equals(transport));
     }
 
+    static boolean fromTransport(CastMessage message, String namespace, String transport) {
+        return forThisSender(message) && namespace.equals(message.getNamespace())
+                && message.getSourceId().equals(transport);
+    }
+
     private boolean fromApp(CastMessage message, String namespace) {
-        return namespace.equals(message.getNamespace()) && message.getSourceId().equals(transportId);
+        return fromTransport(message, namespace, transportId);
     }
 
     private static boolean fromReceiver(CastMessage message) {
-        return NAMESPACE_RECEIVER.equals(message.getNamespace()) && RECEIVER_ID.equals(message.getSourceId());
+        return fromTransport(message, NAMESPACE_RECEIVER, RECEIVER_ID);
+    }
+
+    /** Only one unambiguous row may update a previously established media session. */
+    @Nullable
+    static JSONObject activeMediaStatus(JSONObject payload, int session) {
+        if (session <= 0 || !"MEDIA_STATUS".equals(payload.optString("type"))) return null;
+        JSONArray statuses = payload.optJSONArray("status");
+        if (statuses == null) return null;
+        JSONObject matched = null;
+        for (int i = 0; i < statuses.length(); i++) {
+            JSONObject status = statuses.optJSONObject(i);
+            if (status == null || status.optInt("mediaSessionId", -1) != session) continue;
+            if (matched != null) return null;
+            matched = status;
+        }
+        return matched;
     }
 
     @Nullable
@@ -1020,6 +1033,7 @@ final class CastConnection implements Closeable {
         }
         lastMessageTime = monotonicMillis();
         CastMessage message = CastMessage.parseFrom(bytes);
+        if (!forThisSender(message)) return null;
         if (!NAMESPACE_HEARTBEAT.equals(message.getNamespace())) {
             return message;
         }
