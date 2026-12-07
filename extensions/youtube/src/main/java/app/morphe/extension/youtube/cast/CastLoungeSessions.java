@@ -32,6 +32,8 @@ final class CastLoungeSessions<C, D> {
         private volatile Request request = Request.EMPTY;
         volatile String captions = "";
         CastPlaybackSnapshot lastPlayback;
+        // Lounge executor only: opaque metadata supplied by the owning channel.
+        private String playlistId = "";
 
         Session(C channel, String deviceId) {
             this.channel = Objects.requireNonNull(channel);
@@ -43,11 +45,30 @@ final class CastLoungeSessions<C, D> {
         }
 
         void begin(String video, String token, double start) {
+            begin(video, token, start, null);
+        }
+
+        void begin(String video, String token, double start, String list) {
             if (video == null || video.isEmpty() || token == null || token.isEmpty()) {
                 throw new IllegalArgumentException("Invalid playback request");
             }
+            // Never infer that a different video belongs to the previous playlist.
+            if (!request.videoId().equals(video)) playlistId = "";
+            if (list != null) playlistId = list;
             lastPlayback = null;
             request = new Request(video, token, start);
+        }
+
+        String playlistId() {
+            return playlistId;
+        }
+
+        /** Metadata-only update must not invalidate an already queued service START. */
+        void updatePlaylist(String video, String list) {
+            if (list != null && video != null && !video.isEmpty()
+                    && request.videoId().equals(video)) {
+                playlistId = list;
+            }
         }
 
         boolean acceptsVideo(String video) {

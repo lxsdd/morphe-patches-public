@@ -599,16 +599,20 @@ public final class CastMenuLounge {
         if (params == null) return;
         String id = params.get("videoId");
         String time = params.get("currentTime");
+        String list = params.get("listId");
         String states = params.get("setStatesParams");
         if (states != null) {
             JSONObject playlist = new JSONObject(states).optJSONObject("setPlaylistParams");
             if (playlist != null) {
                 id = playlist.optString("videoId");
                 time = playlist.optString("currentTime");
+                // Nested playlist parameters own their own metadata; do not borrow outer context.
+                Object nestedList = playlist.opt("listId");
+                list = nestedList instanceof String value ? value : null;
             }
         }
         if (id != null && !id.isEmpty()) {
-            binding.begin(id, newCpn(), CastLoungeSessions.position(time, 0));
+            binding.begin(id, newCpn(), CastLoungeSessions.position(time, 0), list);
         }
     }
 
@@ -663,10 +667,13 @@ public final class CastMenuLounge {
                 case "SET_PLAYLIST", "SET_VIDEO" -> {
                     String id = params == null ? null : params.get("videoId");
                     final double time = CastLoungeSessions.position(params == null ? null : params.get("currentTime"), 0);
+                    String list = params == null ? null : params.get("listId");
                     var castDevice = binding.device;
                     if (castDevice != null && binding.acceptsVideo(id)) {
-                        binding.begin(id, newCpn(), time);
+                        binding.begin(id, newCpn(), time, list);
                         startCast(binding, castDevice, binding.request());
+                    } else {
+                        binding.updatePlaylist(id, list);
                     }
                     sendCurrentPlayback(binding);
                 }
@@ -731,7 +738,7 @@ public final class CastMenuLounge {
     private static JSONObject nowPlaying(
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
             CastPlaybackSnapshot snapshot) throws JSONException {
-        return stateParams(snapshot).put("videoId", binding.request().videoId()).put("listId", "");
+        return stateParams(snapshot).put("videoId", binding.request().videoId()).put("listId", binding.playlistId());
     }
 
     private static JSONObject stateParams(CastPlaybackSnapshot snapshot) throws JSONException {

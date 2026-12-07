@@ -152,6 +152,54 @@ public class CastLoungeSessionsTest {
         assertTrue(sessions.requests("video", "b"));
     }
 
+    @Test public void explicitPlaylistMetadataDoesNotReplacePlaybackOrPosition() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route");
+        binding.begin("video-a", "generation-a", 12, "synthetic-list-a");
+        var request = binding.request();
+        binding.lastPlayback = CastPlaybackSnapshot.observe(null, "generation-a", 12,
+                "PLAYING", "", 25, 100, 1, 1000);
+        var snapshot = binding.lastPlayback;
+        assertFalse(binding.acceptsVideo("video-a"));
+        assertEquals("synthetic-list-a", binding.playlistId());
+        binding.updatePlaylist("video-a", "synthetic-list-b");
+        assertEquals("synthetic-list-b", binding.playlistId());
+        assertSame(request, binding.request());
+        assertSame(snapshot, binding.lastPlayback);
+        assertTrue(sessions.requests("video-a", "generation-a"));
+        binding.updatePlaylist("video-a", null);
+        binding.updatePlaylist("video-b", "foreign-list");
+        binding.updatePlaylist(null, "foreign-list");
+        binding.updatePlaylist("", "foreign-list");
+        assertEquals("synthetic-list-b", binding.playlistId());
+        binding.updatePlaylist("video-a", "");
+        assertEquals("", binding.playlistId());
+        assertSame(request, binding.request());
+    }
+
+    @Test public void playlistMetadataIsNotInferredAcrossVideosOrBindings() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route-a");
+        binding.begin("video-a", "generation-a", 0, "synthetic-list-a");
+        binding.begin("video-a", "generation-b", 0);
+        assertEquals("synthetic-list-a", binding.playlistId());
+        binding.begin("video-b", "generation-c", 0);
+        assertEquals("", binding.playlistId());
+        binding.begin("video-c", "generation-d", 0, "synthetic-list-c");
+        assertEquals("synthetic-list-c", binding.playlistId());
+        try {
+            binding.begin("", "generation-e", 0, "invalid-list");
+            fail("Invalid playback accepted");
+        } catch (IllegalArgumentException expected) {
+            assertEquals("synthetic-list-c", binding.playlistId());
+        }
+        var replacement = sessions.bind(new Object(), "synthetic-route-b");
+        assertEquals("", replacement.playlistId());
+        binding.updatePlaylist("video-c", "late-list");
+        assertEquals("", replacement.playlistId());
+        assertFalse(sessions.owns(binding));
+    }
+
     @Test public void endReceiptTracksPendingPlaybackAndClearsOnClose() {
         var queue = new CastControlQueue<String>();
         assertNull(queue.generation());
