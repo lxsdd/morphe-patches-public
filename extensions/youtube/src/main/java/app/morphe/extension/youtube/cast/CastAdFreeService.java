@@ -327,6 +327,13 @@ public final class CastAdFreeService extends Service {
                     }
                 }
 
+                // A later request may have arrived during stream fetch or receiver setup.
+                // Keep the established connection/server; skip superseded preparation.
+                if (!isCurrentLoad(castConnection, video.requestToken())) {
+                    video = takeNext(castConnection);
+                    continue;
+                }
+
                 // Each video has its own urls, so the receiver does not reuse what it has of the previous one.
                 @Nullable CastConnection.Listener listener = loadVideo(castConnection, streamServer, streams,
                         video, "video" + load + "/", cache.folder());
@@ -555,6 +562,14 @@ public final class CastAdFreeService extends Service {
         Logger.printInfo(() -> "Cast handoff REJECTED reason=" + reason.name());
     }
 
+    /** Worker-side admission for every explicit LOAD, including all fallback formats. */
+    private boolean isCurrentLoad(CastConnection active, String requestToken) {
+        synchronized (lifecycleLock) {
+            return ownsWorker() && connection == active && !verifyingHandoff
+                    && controls.matches(requestToken) && nextVideo.get() == null;
+        }
+    }
+
     /**
      * Loads the video and waits until it plays.
      *
@@ -566,6 +581,7 @@ public final class CastAdFreeService extends Service {
     private CastConnection.Listener loadVideo(CastConnection castConnection, CastStreamServer streamServer,
                                               CastStreams streams, Video video, String pathPrefix, File cacheFolder)
             throws IOException, JSONException {
+        if (!isCurrentLoad(castConnection, video.requestToken())) return null;
         final int maxHeight = Settings.CAST_AD_FREE_QUALITY.get().maxHeight;
         streamServer.clear();
         for (CastStreams.Stream stream : streams.streams) {
@@ -594,7 +610,7 @@ public final class CastAdFreeService extends Service {
                 video.startSeconds(), SystemClock.elapsedRealtime());
         Object token = new Object();
         synchronized (lifecycleLock) {
-            if (!ownsWorker() || connection != castConnection) {
+            if (!isCurrentLoad(castConnection, video.requestToken())) {
                 return null;
             }
             castStreams = streams;
@@ -616,10 +632,11 @@ public final class CastAdFreeService extends Service {
         // DASH plays the qualities of one codec, and adapts to the network.
         // Receivers without a DASH player get one file instead.
         boolean playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.MANIFEST_PATH),
-                DASH_CONTENT_TYPE, media, listener);
+                DASH_CONTENT_TYPE, media, listener,
+                () -> isCurrentLoad(castConnection, video.requestToken()));
         @Nullable CastStreams.Stream videoStream = streams.progressiveVideo(maxHeight);
         @Nullable CastStreams.Stream audio = streams.progressiveAudio();
-        if (!playing && nextVideo.get() != null) {
+        if (!playing && !isCurrentLoad(castConnection, video.requestToken())) {
             return null;
         }
         if (!playing && videoStream != null && audio != null) {
@@ -627,9 +644,10 @@ public final class CastAdFreeService extends Service {
             streamServer.put(pathPrefix + CastStreamServer.MP4_PATH,
                     new VirtualMp4(videoStream, audio, streams.userAgent, streams.durationSeconds));
             playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.MP4_PATH),
-                    MP4_CONTENT_TYPE, media, listener);
+                    MP4_CONTENT_TYPE, media, listener,
+                    () -> isCurrentLoad(castConnection, video.requestToken()));
 
-            if (!playing && nextVideo.get() != null) {
+            if (!playing && !isCurrentLoad(castConnection, video.requestToken())) {
                 return null;
             }
             if (!playing && !Thread.currentThread().isInterrupted()) {
@@ -644,14 +662,16 @@ public final class CastAdFreeService extends Service {
                                         showProgress(fraction, video.requestToken());
                                     }
                                 }
-                            }, () -> !ownsWorker() || nextVideo.get() != null);
+                            }, () -> !isCurrentLoad(castConnection, video.requestToken()));
                 } catch (CastMediaFile.CancelledException ex) {
                     return null;
                 }
+                if (!isCurrentLoad(castConnection, video.requestToken())) return null;
                 streamServer.put(pathPrefix + CastStreamServer.FILE_PATH,
                         CastStreamServer.file(file, MP4_CONTENT_TYPE));
                 playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.FILE_PATH),
-                        MP4_CONTENT_TYPE, media, listener);
+                        MP4_CONTENT_TYPE, media, listener,
+                        () -> isCurrentLoad(castConnection, video.requestToken()));
             }
         }
         if (!playing) {

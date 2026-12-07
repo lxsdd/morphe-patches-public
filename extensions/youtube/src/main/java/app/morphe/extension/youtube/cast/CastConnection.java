@@ -28,6 +28,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -313,13 +314,20 @@ final class CastConnection implements Closeable {
         send(transportId, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
     }
 
+    /** Reject a LOAD or load completion when the worker already knows the request is stale. */
+    static boolean loadAllowed(boolean closed, boolean stopReading, BooleanSupplier stillRequested) {
+        return !closed && !stopReading && !Thread.currentThread().isInterrupted()
+                && stillRequested.getAsBoolean();
+    }
+
     /**
      * Loads the media and waits until it plays. Blocks the calling thread.
      *
      * @return If the receiver plays the media, or false if it cannot play it.
      */
-    boolean loadAndWait(String url, String contentType, Media media, Listener listener)
-            throws IOException, JSONException {
+    boolean loadAndWait(String url, String contentType, Media media, Listener listener,
+                        BooleanSupplier stillRequested) throws IOException, JSONException {
+        if (!loadAllowed(closed, stopReading, stillRequested)) return false;
         activeContentId = null;
         transferHint = null; // No endpoint hint survives an explicit new media load.
         final int loadRequestId = requestId.getAndIncrement();
@@ -346,7 +354,7 @@ final class CastConnection implements Closeable {
         activeLoadRequestId = loadRequestId;
         final long deadline = monotonicMillis() + LOAD_TIMEOUT_MILLISECONDS;
         while (monotonicMillis() < deadline) {
-            if (stopReading) {
+            if (!loadAllowed(closed, stopReading, stillRequested)) {
                 // Another video is loaded instead.
                 stopReading = false;
                 return false;
@@ -375,6 +383,7 @@ final class CastConnection implements Closeable {
                             && !url.equals(loadedMedia.optString("contentId"))) {
                         continue;
                     }
+                    if (!loadAllowed(closed, stopReading, stillRequested)) return false;
                     mediaSessionId = status.optInt("mediaSessionId", mediaSessionId);
                     listener.onMediaStatus(status);
                     String state = status.optString("playerState");

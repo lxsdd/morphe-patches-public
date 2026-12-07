@@ -282,6 +282,20 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void supersededLoadAndFallbackCannotUseTheOldGeneration() {
+        var queue = new CastControlQueue<String>();
+        queue.begin("generation-a");
+        assertTrue(CastConnection.loadAllowed(false, false, () -> queue.matches("generation-a")));
+        queue.begin("generation-b");
+        assertFalse(CastConnection.loadAllowed(false, false, () -> queue.matches("generation-a")));
+        assertTrue(CastConnection.loadAllowed(false, false, () -> queue.matches("generation-b")));
+        assertFalse(CastConnection.loadAllowed(false, true, () -> queue.matches("generation-b")));
+        assertFalse(CastConnection.loadAllowed(true, false, () -> queue.matches("generation-b")));
+        queue.clear();
+        assertFalse(CastConnection.loadAllowed(false, false, () -> queue.matches("generation-b")));
+    }
+
+    @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
         cancelled.live = false;
