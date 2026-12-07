@@ -200,6 +200,52 @@ public class CastLoungeSessionsTest {
         assertFalse(sessions.owns(binding));
     }
 
+    @Test public void repeatedEndObservationsDoNotEmitAnotherStateTransition() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route");
+        binding.begin("video-a", "generation-a", 0);
+        var playing = CastPlaybackSnapshot.observe(null, "generation-a", 0,
+                "PLAYING", "", 90, 100, 1, 1000);
+        assertTrue(binding.recordObservation("video-a", playing));
+        var end = CastPlaybackSnapshot.observe(playing, "generation-a", 0,
+                "IDLE", "FINISHED", 100, 100, 1, 2000);
+        assertTrue(binding.recordObservation("video-a", end));
+        assertTrue(binding.acceptsVideo("video-a"));
+        var repeated = CastPlaybackSnapshot.observe(end, "generation-a", 0,
+                "IDLE", "FINISHED", 100, 101, 1, 3000);
+        assertFalse(binding.recordObservation("video-a", repeated));
+        assertSame(repeated, binding.lastPlayback); // Retain corrected duration for queries.
+        var partial = CastPlaybackSnapshot.observe(repeated, "generation-a", 0,
+                null, "", Double.NaN, Double.NaN, Double.NaN, 4000);
+        assertFalse(binding.recordObservation("video-a", partial));
+        assertTrue(binding.acceptsVideo("video-a"));
+        assertTrue(binding.recordObservation("video-a", playing)); // Actual resumed state.
+        assertFalse(binding.acceptsVideo("video-a"));
+        assertTrue(binding.recordObservation("video-a", end));
+    }
+
+    @Test public void terminalDeduplicationCannotLeakIntoNextRequest() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route");
+        binding.begin("video-a", "generation-a", 0);
+        var oldEnd = CastPlaybackSnapshot.observe(null, "generation-a", 0,
+                "IDLE", "FINISHED", 100, 100, 1, 1000);
+        assertTrue(binding.recordObservation("video-a", oldEnd));
+        binding.begin("video-a", "generation-b", 0);
+        assertFalse(binding.recordObservation("video-a", oldEnd));
+        assertNull(binding.lastPlayback);
+        var newEnd = CastPlaybackSnapshot.observe(null, "generation-b", 0,
+                "IDLE", "FINISHED", 100, 100, 1, 2000);
+        assertFalse(binding.recordObservation("foreign-video", newEnd));
+        assertFalse(binding.recordObservation("video-a", null));
+        var stopped = CastPlaybackSnapshot.observe(null, "generation-b", 0,
+                "IDLE", "CANCELLED", 0, 100, 1, 2000);
+        assertFalse(binding.recordObservation("video-a", stopped));
+        assertNull(binding.lastPlayback);
+        assertTrue(binding.recordObservation("video-a", newEnd));
+        assertFalse(binding.recordObservation("video-a", newEnd));
+    }
+
     @Test public void endReceiptTracksPendingPlaybackAndClearsOnClose() {
         var queue = new CastControlQueue<String>();
         assertNull(queue.generation());

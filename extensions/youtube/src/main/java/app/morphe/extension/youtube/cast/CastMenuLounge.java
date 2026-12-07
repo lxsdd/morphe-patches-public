@@ -418,12 +418,14 @@ public final class CastMenuLounge {
                     || !current.getAsBoolean()) return;
             try {
                 double oldDuration = binding.lastPlayback == null ? -1 : binding.lastPlayback.durationSeconds();
-                binding.lastPlayback = snapshot;
-                if (snapshot.durationSeconds() >= 0 && snapshot.durationSeconds() != oldDuration
+                boolean stateEvent = binding.recordObservation(expectedVideo, snapshot);
+                // Keep duplicate terminal observations for explicit queries, but do not
+                // resend an unsolicited terminal status even when duration is corrected.
+                if (stateEvent && snapshot.durationSeconds() >= 0 && snapshot.durationSeconds() != oldDuration
                         && current.getAsBoolean()) {
                     sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot));
                 }
-                if (sessions.owns(binding) && binding.matches(expectedVideo, expectedCpn)
+                if (stateEvent && sessions.owns(binding) && binding.matches(expectedVideo, expectedCpn)
                         && current.getAsBoolean()) {
                     sendToApp(binding, "ON_STATE_CHANGED", stateParams(snapshot));
                 }
@@ -431,7 +433,8 @@ public final class CastMenuLounge {
                 Logger.printInfo(() -> "Local Cast media status rejected");
             }
         };
-        // Preserve distinct state transitions and every explicit end-of-video event.
+        // Preserve the ordering of terminal observations; repeated end transitions are
+        // suppressed on the owning lounge executor after checking the exact request.
         if (snapshot.state() == CastPlaybackSnapshot.State.ENDED) dispatch.barrier(publish);
         else dispatch.latest(binding, "media:" + expectedCpn + ":" + snapshot.state(), "snapshot", publish);
     }

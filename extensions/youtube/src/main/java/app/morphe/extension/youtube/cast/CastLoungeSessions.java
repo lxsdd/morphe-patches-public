@@ -71,6 +71,22 @@ final class CastLoungeSessions<C, D> {
             }
         }
 
+        /**
+         * Store an observation of this exact request on the lounge executor.
+         * Repeated terminal snapshots (including partial status after FINISHED) are not
+         * a second end transition. Explicit nonterminal observations can resume playback.
+         */
+        boolean recordObservation(String video, CastPlaybackSnapshot snapshot) {
+            if (snapshot == null || !request.matches(video, snapshot.generation())
+                    || snapshot.state() == CastPlaybackSnapshot.State.STOPPED) return false;
+            boolean repeatedEnd = lastPlayback != null
+                    && request.matchesToken(lastPlayback.generation())
+                    && lastPlayback.state() == CastPlaybackSnapshot.State.ENDED
+                    && snapshot.state() == CastPlaybackSnapshot.State.ENDED;
+            lastPlayback = snapshot;
+            return !repeatedEnd;
+        }
+
         boolean acceptsVideo(String video) {
             Request active = request;
             return video != null && !video.isEmpty() && (!active.videoId().equals(video)
