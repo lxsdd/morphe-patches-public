@@ -97,7 +97,7 @@ final class CastConnection implements Closeable {
     private static final String NAMESPACE_RECEIVER = "urn:x-cast:com.google.cast.receiver";
     private static final String NAMESPACE_MEDIA = "urn:x-cast:com.google.cast.media";
     private boolean multizoneRequested;
-    @Nullable private CastTransferHint transferHint;
+    @Nullable private CastTransferHint.Announcement transferHint;
 
     private static final String SENDER_ID = "sender-0";
     private static final String RECEIVER_ID = "receiver-0";
@@ -725,8 +725,12 @@ final class CastConnection implements Closeable {
         if (observation == null) return false;
         Logger.printInfo(() -> "Cast handoff TRANSFER_COMPARE " + observation.diagnostic());
         CastTransferHint hint = observation.hint();
-        if (hint == null) return false;
-        transferHint = hint;
+        if (hint == null) {
+            // A newer receiver announcement supersedes previous endpoint evidence.
+            transferHint = null;
+            return false;
+        }
+        transferHint = new CastTransferHint.Announcement(hint, expected, System.nanoTime());
         Logger.printInfo(() -> "Cast handoff TRANSFER_HINT same_host=true app_session_equal=true"
                 + " port_changed=" + (hint.port() != getRemotePort()));
         return true;
@@ -734,8 +738,10 @@ final class CastConnection implements Closeable {
 
     /** Briefly drain an event queued behind CLOSE/RECEIVER_STATUS, without writing any command. */
     @Nullable
-    CastTransferHint pendingTransfer(CastHandoff.Identity expected) {
-        if (transferHint != null && transferHint.port() != getRemotePort()) return transferHint;
+    CastTransferHint.Announcement pendingTransfer(CastHandoff.Identity expected) {
+        if (transferHint != null && transferHint.validFor(expected, System.nanoTime())
+                && transferHint.port() != getRemotePort()) return transferHint;
+        transferHint = null;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
         try {
             for (int i = 0; i < 16 && !closed && !Thread.currentThread().isInterrupted()
@@ -743,7 +749,8 @@ final class CastConnection implements Closeable {
                 CastMessage message = read();
                 if (message == null) break;
                 observeTransfer(message, expected);
-                if (transferHint != null && transferHint.port() != getRemotePort()) return transferHint;
+                if (transferHint != null && transferHint.validFor(expected, System.nanoTime())
+                        && transferHint.port() != getRemotePort()) return transferHint;
             }
         } catch (IOException | JSONException ignored) { }
         return null;
@@ -823,9 +830,9 @@ final class CastConnection implements Closeable {
         }
         transportId = proof.transport();
         sessionId = proof.appSession();
-        // Candidate observations were compared against the pre-transfer identity. They cannot
-        // authorize another changed-app probe after that identity has been superseded.
-        if (!expected.appSessionId().equals(sessionId)) transferHint = null;
+        // A newly verified connection must obtain its own fresh transfer announcement.
+        // Events collected during candidate verification do not grant future transfer authority.
+        transferHint = null;
         mediaSessionId = expected.mediaSessionId();
         activeContentId = expected.contentId();
         volumeState = proof.volumeState();

@@ -20,6 +20,17 @@ import app.morphe.extension.youtube.cast.CastChannel.CastMessage;
 record CastTransferHint(int port) {
     static final String NAMESPACE = "urn:x-cast:com.google.cast.multizone";
 
+    /** Evidence belongs to one identity and one bounded monotonic transfer interval. */
+    record Announcement(CastTransferHint hint, CastHandoff.Identity identity, long observedNanos) {
+        int port() { return hint.port(); }
+
+        boolean validFor(CastHandoff.Identity expected, long now) {
+            long elapsed = now - observedNanos;
+            return identity.valid() && identity.equals(expected)
+                    && elapsed >= 0 && elapsed < CastHandoff.WINDOW_NANOS;
+        }
+    }
+
     static CastTransferHint parse(CastMessage message, CastHandoff.Identity expected, InetAddress host) {
         Observation observation = inspect(message, expected, host);
         return observation == null ? null : observation.hint();

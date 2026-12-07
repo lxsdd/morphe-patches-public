@@ -437,7 +437,7 @@ public final class CastAdFreeService extends Service {
         }
         final long started = System.nanoTime();
         Logger.printInfo(() -> "Cast handoff BEGIN server_retained=true");
-        CastTransferHint initialHint = previous.pendingTransfer(expected);
+        CastTransferHint.Announcement initialHint = previous.pendingTransfer(expected);
         if (initialHint != null) candidates.offerTransfer(host, initialHint.port());
         previous.close();
         // Discover only during the bounded verification interval. A discovery record is not proof.
@@ -500,18 +500,28 @@ public final class CastAdFreeService extends Service {
                     }
                     // Only the original connection's session-bound transfer announcement can
                     // authorize probing a changed app session; not a later discovery/candidate hint.
-                    boolean originalTransferAnnounced = initialHint != null && initialHint.port() == port;
+                    boolean originalTransferAnnounced = initialHint != null && initialHint.port() == port
+                            && initialHint.validFor(expected, System.nanoTime());
                     JSONObject status = candidate.reattach(expected, deadline, originalTransferAnnounced,
                             CastAdFreeService::logHandoffRejection);
                     if (status == null && ownsWorker() && deadline - System.nanoTime() > 0) {
-                        CastTransferHint hint = candidate.pendingTransfer(expected);
+                        CastTransferHint.Announcement hint = candidate.pendingTransfer(expected);
                         if (hint != null) candidates.offerTransfer(host, hint.port());
+                    }
+                    boolean changedApp = status != null
+                            && !expected.appSessionId().equals(candidate.handoffIdentity().appSessionId());
+                    if (changedApp && (initialHint == null || initialHint.port() != port
+                            || !initialHint.validFor(expected, System.nanoTime()))) {
+                        logHandoffRejection(CastHandoff.Rejection.DEADLINE);
+                        continue;
                     }
                     synchronized (lifecycleLock) {
                         if (status != null && ownsWorker() && verifyingHandoff && server == retainedServer
                                 && retainedServer.isOpen() && verifyingConnection == candidate
                                 && candidates.remainingNanos() > 0
-                                && deadline - System.nanoTime() > 0 && candidate.claimVerification()) {
+                                && deadline - System.nanoTime() > 0
+                                && (!changedApp || initialHint.validFor(expected, System.nanoTime()))
+                                && candidate.claimVerification()) {
                             connection = candidate;
                             verifyingConnection = null;
                             verifyingHandoff = false;

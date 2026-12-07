@@ -48,6 +48,19 @@ public class CastTransferHintTest {
         assertNull(parse(update("original-app","127.0.0.1",32001,UUID).put("type","MULTIZONE_STATUS")));
     }
 
+    @Test public void transferAnnouncementExpiresAndCannotCrossIdentityBoundary() {
+        var hint = new CastTransferHint.Announcement(new CastTransferHint(32001), ID, 100);
+        assertEquals(32001, hint.port());
+        assertTrue(hint.validFor(ID, 100));
+        assertTrue(hint.validFor(ID, 100 + CastHandoff.WINDOW_NANOS - 1));
+        assertFalse(hint.validFor(ID, 100 + CastHandoff.WINDOW_NANOS));
+        assertFalse(hint.validFor(ID, 99));
+        assertFalse(hint.validFor(new CastHandoff.Identity("original-app", 8, "synthetic-url", "old-transport"), 101));
+        assertFalse(hint.validFor(new CastHandoff.Identity("original-app", 7, "other-url", "old-transport"), 101));
+        assertFalse(hint.validFor(new CastHandoff.Identity("original-app", 7, "synthetic-url", "new-transport"), 101));
+        assertFalse(hint.validFor(new CastHandoff.Identity("successor-app", 7, "synthetic-url", "old-transport"), 101));
+    }
+
     @Test public void wrongHostAndSessionAreDiagnosedWithoutLeakingIdentifiers() throws Exception {
         var observation = CastTransferHint.inspect(frame("receiver-0","sender-0",CastTransferHint.NAMESPACE,
                 update("foreign-app","127.0.0.2",32001,UUID)), ID, host());
