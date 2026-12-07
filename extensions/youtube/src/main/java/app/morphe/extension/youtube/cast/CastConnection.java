@@ -320,6 +320,66 @@ final class CastConnection implements Closeable {
                 && stillRequested.getAsBoolean();
     }
 
+    /** One explicit LOAD: positive media session and exact content before accepting partial status. */
+    static final class LoadReceipt {
+        private final int request;
+        private final int previousSession;
+        private final String content;
+        private final String transport;
+        private int confirmedSession;
+
+        LoadReceipt(int request, int previousSession, String content, String transport) {
+            this.request = request;
+            this.previousSession = previousSession;
+            this.content = content;
+            this.transport = transport;
+        }
+
+        @Nullable
+        JSONObject observe(CastMessage frame, JSONObject payload) throws JSONException {
+            if (!NAMESPACE_MEDIA.equals(frame.getNamespace()) || !frame.getSourceId().equals(transport)
+                    || !forThisSender(frame) || !"MEDIA_STATUS".equals(payload.optString("type"))) return null;
+            int reply = payload.optInt("requestId", 0);
+            if (reply != 0 && reply != request) return null;
+            if (reply == request && !SENDER_ID.equals(frame.getDestinationId())) return null;
+            JSONArray statuses = payload.optJSONArray("status");
+            if (statuses == null) return null;
+            JSONObject matched = null;
+            int candidateSession = 0;
+            for (int i = 0; i < statuses.length(); i++) {
+                JSONObject status = statuses.optJSONObject(i);
+                if (status == null) continue;
+                int id = status.optInt("mediaSessionId", -1);
+                if (id <= 0 || id == previousSession || (confirmedSession != 0 && id != confirmedSession)) continue;
+                JSONObject media = status.optJSONObject("media");
+                boolean hasContent = media != null && media.has("contentId");
+                if (hasContent && !content.equals(media.optString("contentId"))) {
+                    if (id == confirmedSession) return null;
+                    continue;
+                }
+                boolean correlatedError = reply == request && "IDLE".equals(status.optString("playerState"))
+                        && "ERROR".equals(status.optString("idleReason"));
+                if (!hasContent && confirmedSession == 0 && !correlatedError) continue;
+                if (matched != null) return null; // No arbitrary first-row selection.
+                matched = status;
+                candidateSession = id;
+            }
+            if (matched == null) return null;
+            // Conflicting duplicate rows for the selected session invalidate the frame.
+            int count = 0;
+            for (int i = 0; i < statuses.length(); i++) {
+                JSONObject row = statuses.optJSONObject(i);
+                if (row != null && row.optInt("mediaSessionId", -1) == candidateSession) count++;
+            }
+            if (count != 1) return null;
+            JSONObject selectedMedia = matched.optJSONObject("media");
+            if (selectedMedia != null && content.equals(selectedMedia.optString("contentId"))) {
+                confirmedSession = candidateSession;
+            }
+            return matched;
+        }
+    }
+
     /**
      * Loads the media and waits until it plays. Blocks the calling thread.
      *
@@ -335,6 +395,7 @@ final class CastConnection implements Closeable {
         final int previousSessionId = mediaSessionId;
         final String expectedAppSession = sessionId;
         final String expectedTransport = transportId;
+        LoadReceipt receipt = new LoadReceipt(loadRequestId, previousSessionId, url, expectedTransport);
         send(transportId, NAMESPACE_MEDIA, new JSONObject()
                 .put("type", "LOAD")
                 .put("requestId", loadRequestId)
@@ -367,24 +428,10 @@ final class CastConnection implements Closeable {
             JSONObject payload = new JSONObject(message.getPayloadUtf8());
             switch (payload.optString("type")) {
                 case "MEDIA_STATUS" -> {
-                    if (!fromApp(message, NAMESPACE_MEDIA)) {
-                        continue;
-                    }
-                    JSONArray statuses = payload.optJSONArray("status");
-                    if (statuses == null || statuses.length() == 0) {
-                        continue;
-                    }
-                    JSONObject status = statuses.getJSONObject(0);
-                    if (previousSessionId != 0 && status.optInt("mediaSessionId") == previousSessionId) {
-                        continue;
-                    }
-                    JSONObject loadedMedia = status.optJSONObject("media");
-                    if (loadedMedia != null && loadedMedia.has("contentId")
-                            && !url.equals(loadedMedia.optString("contentId"))) {
-                        continue;
-                    }
+                    JSONObject status = receipt.observe(message, payload);
+                    if (status == null) continue;
                     if (!loadAllowed(closed, stopReading, stillRequested)) return false;
-                    mediaSessionId = status.optInt("mediaSessionId", mediaSessionId);
+                    mediaSessionId = status.getInt("mediaSessionId");
                     listener.onMediaStatus(status);
                     String state = status.optString("playerState");
                     if (state.equals("PLAYING") || state.equals("PAUSED")) {
@@ -396,8 +443,9 @@ final class CastConnection implements Closeable {
                     }
                 }
                 case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
-                    if (fromApp(message, NAMESPACE_MEDIA) && payload.optInt("requestId") == loadRequestId) {
-                        Logger.printInfo(() -> "Receiver did not load the media: " + payload);
+                    if (fromApp(message, NAMESPACE_MEDIA) && SENDER_ID.equals(message.getDestinationId())
+                            && payload.optInt("requestId", -1) == loadRequestId) {
+                        Logger.printInfo(() -> "Receiver did not load the media");
                         return false;
                     }
                 }

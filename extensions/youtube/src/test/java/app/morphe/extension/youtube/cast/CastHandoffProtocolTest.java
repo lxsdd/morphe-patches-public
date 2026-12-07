@@ -295,6 +295,59 @@ public class CastHandoffProtocolTest {
         assertFalse(CastConnection.loadAllowed(false, false, () -> queue.matches("generation-b")));
     }
 
+    private static JSONObject loadStatus(CastConnection.LoadReceipt receipt, String source,
+                                         String destination, int request, JSONArray rows) throws Exception {
+        JSONObject payload = media(request, rows);
+        return receipt.observe(frame(source, destination, MEDIA, payload), payload);
+    }
+
+    @Test
+    public void loadRequiresContentProofBeforeAcceptingPartialStatuses() throws Exception {
+        var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
+        JSONObject partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PLAYING");
+        assertNull(loadStatus(receipt, "transport", "sender-0", 21, new JSONArray().put(partial)));
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 20,
+                new JSONArray().put(status(8, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "old-transport", "sender-0", 21,
+                new JSONArray().put(status(8, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "other", 21,
+                new JSONArray().put(status(8, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "*", 21,
+                new JSONArray().put(status(8, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 21,
+                new JSONArray().put(status(7, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "*", 0,
+                new JSONArray().put(status(0, "new-content", "PLAYING"))));
+        assertNotNull(loadStatus(receipt, "transport", "*", 0,
+                new JSONArray().put(status(7, "old-content", "PLAYING"))
+                        .put(status(8, "new-content", "BUFFERING"))));
+        assertNotNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        assertNull(loadStatus(receipt, "transport", "*", 0,
+                new JSONArray().put(status(9, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "*", 0,
+                new JSONArray().put(status(8, "foreign-content", "PLAYING"))));
+    }
+
+    @Test
+    public void ambiguousLoadStatusCannotEstablishSessionAndCorrelatedErrorDoesNotProveContent() throws Exception {
+        var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
+        JSONObject first = status(8, "new-content", "BUFFERING");
+        assertNull(loadStatus(receipt, "transport", "sender-0", 21,
+                new JSONArray().put(first).put(status(9, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 21,
+                new JSONArray().put(first).put(status(8, "foreign-content", "PLAYING"))));
+        JSONObject partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PLAYING");
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        JSONObject error = new JSONObject().put("mediaSessionId", 8).put("playerState", "IDLE")
+                .put("idleReason", "ERROR");
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(error)));
+        assertNotNull(loadStatus(receipt, "transport", "sender-0", 21, new JSONArray().put(error)));
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        assertNotNull(loadStatus(receipt, "transport", "sender-0", 21, new JSONArray().put(first)));
+        assertNotNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+    }
+
     @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
