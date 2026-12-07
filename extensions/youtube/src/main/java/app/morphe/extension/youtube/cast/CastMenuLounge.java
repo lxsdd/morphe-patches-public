@@ -374,7 +374,7 @@ public final class CastMenuLounge {
             Context context = Utils.getContext();
             if (CastAdFreeService.isRunning()) {
                 Utils.runOnMainThread(() -> {
-                    if (sessions.current() == null) CastAdFreeService.stop(context, binding.cpn);
+                    if (sessions.current() == null) CastAdFreeService.stop(context, binding.request().token());
                 });
             }
         } catch (Exception ex) {
@@ -391,9 +391,9 @@ public final class CastMenuLounge {
      */
     static void onCastEnded(String playbackToken, BooleanSupplier stillEnded) {
         var binding = sessions.current();
-        if (binding == null || playbackToken == null || !playbackToken.equals(binding.cpn)) return;
+        if (binding == null || playbackToken == null || !playbackToken.equals(binding.request().token())) return;
         dispatch.barrier(() -> {
-            if (sessions.owns(binding) && playbackToken.equals(binding.cpn) && stillEnded.getAsBoolean()) {
+            if (sessions.owns(binding) && playbackToken.equals(binding.request().token()) && stillEnded.getAsBoolean()) {
                 sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
             }
         });
@@ -608,9 +608,7 @@ public final class CastMenuLounge {
             }
         }
         if (id != null && !id.isEmpty()) {
-            binding.videoId = id;
-            binding.startSeconds = CastLoungeSessions.position(time, 0);
-            binding.cpn = newCpn();
+            binding.begin(id, newCpn(), CastLoungeSessions.position(time, 0));
         }
     }
 
@@ -618,7 +616,7 @@ public final class CastMenuLounge {
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding) throws JSONException {
         if (!sessions.owns(binding)) return;
         var found = devicesById.get(binding.deviceId);
-        if (found == null || (binding.videoId.isEmpty() && !isPickedInCastMenu())) {
+        if (found == null || (binding.request().videoId().isEmpty() && !isPickedInCastMenu())) {
             sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
             return;
         }
@@ -632,12 +630,12 @@ public final class CastMenuLounge {
                 .put("clientName", "tvhtml5")
                 .put("capabilities", ""));
         sendToApp(binding, "LOUNGE_STATUS", new JSONObject().put("devices", devices.toString()));
-        if (binding.videoId.isEmpty()) {
+        if (binding.request().videoId().isEmpty()) {
             sendToApp(binding, "NOW_PLAYING", new JSONObject());
             return;
         }
         sendCurrentPlayback(binding);
-        startCast(binding, found, binding.videoId, binding.startSeconds);
+        startCast(binding, found, binding.request());
     }
 
     /**
@@ -666,32 +664,29 @@ public final class CastMenuLounge {
                     String id = params == null ? null : params.get("videoId");
                     final double time = CastLoungeSessions.position(params == null ? null : params.get("currentTime"), 0);
                     var castDevice = binding.device;
-                    if (id != null && !id.isEmpty() && !id.equals(binding.videoId) && castDevice != null) {
-                        binding.videoId = id;
-                        binding.startSeconds = time;
-                        binding.lastPlayback = null;
-                        binding.cpn = newCpn();
-                        startCast(binding, castDevice, id, time);
+                    if (castDevice != null && binding.acceptsVideo(id)) {
+                        binding.begin(id, newCpn(), time);
+                        startCast(binding, castDevice, binding.request());
                     }
                     sendCurrentPlayback(binding);
                 }
-                case "PLAY" -> CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::play);
-                case "PAUSE" -> CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::pause);
+                case "PLAY" -> CastAdFreeService.command(binding.request().token(), CastControlQueue.Kind.PLAYBACK, CastConnection::play);
+                case "PAUSE" -> CastAdFreeService.command(binding.request().token(), CastControlQueue.Kind.PLAYBACK, CastConnection::pause);
                 case "SEEK_TO" -> {
                     final double time = CastLoungeSessions.position(params == null ? null : params.get("newTime"), Double.NaN);
                     if (Double.isFinite(time)) {
-                        CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.SEEK, connection -> connection.seek(time));
+                        CastAdFreeService.command(binding.request().token(), CastControlQueue.Kind.SEEK, connection -> connection.seek(time));
                     }
                 }
                 case "SET_VOLUME" -> {
                     final double level = CastVolumeState.commandLevel(params == null ? null : params.get("volume"));
-                    if (CastVolumeState.validLevel(level)) CastAdFreeService.setVolume(binding.cpn, level);
+                    if (CastVolumeState.validLevel(level)) CastAdFreeService.setVolume(binding.request().token(), level);
                 }
                 case "STOP_VIDEO", "STOP" -> {
                     Context context = Utils.getContext();
-                    String token = binding.cpn;
+                    String token = binding.request().token();
                     Utils.runOnMainThread(() -> {
-                        if (sessions.owns(binding) && token.equals(binding.cpn)) {
+                        if (sessions.owns(binding) && token.equals(binding.request().token())) {
                             CastAdFreeService.stop(context, token);
                         }
                     });
@@ -699,7 +694,7 @@ public final class CastMenuLounge {
                 case "SET_SUBTITLES_TRACK" -> {
                     String vssId = params == null ? null : params.get("vss_id");
                     binding.captions = vssId == null ? "" : vssId;
-                    CastAdFreeService.setCaptions(binding.cpn, binding.captions);
+                    CastAdFreeService.setCaptions(binding.request().token(), binding.captions);
                     sendToApp(binding, "ON_SUBTITLES_TRACK_CHANGED", params == null ? new JSONObject() : new JSONObject(params));
                 }
                 case "GET_NOW_PLAYING" -> sendCurrentPlayback(binding);
@@ -712,31 +707,31 @@ public final class CastMenuLounge {
 
     private static void startCast(
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
-            CastDeviceFinder.CastDevice castDevice, String id, double start) {
+            CastDeviceFinder.CastDevice castDevice, CastLoungeSessions.Request request) {
         Context context = Utils.getContext();
-        String token = binding.cpn;
         Utils.runOnMainThread(() -> {
-            if (sessions.owns(binding) && binding.matches(id, token)) {
-                CastAdFreeService.start(context, castDevice, id, start, token);
+            if (sessions.owns(binding) && binding.request() == request && !request.token().isEmpty()) {
+                CastAdFreeService.start(context, castDevice, request.videoId(), request.startSeconds(), request.token());
             }
         });
     }
 
     private static void sendCurrentPlayback(
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding) throws JSONException {
-        if (binding.videoId.isEmpty()) {
+        CastLoungeSessions.Request request = binding.request();
+        if (request.videoId().isEmpty()) {
             sendToApp(binding, "NOW_PLAYING", new JSONObject());
             return;
         }
-        CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(binding.lastPlayback, binding.cpn,
-                binding.startSeconds, SystemClock.elapsedRealtime());
+        CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(binding.lastPlayback, request.token(),
+                request.startSeconds(), SystemClock.elapsedRealtime());
         sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot));
     }
 
     private static JSONObject nowPlaying(
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
             CastPlaybackSnapshot snapshot) throws JSONException {
-        return stateParams(snapshot).put("videoId", binding.videoId).put("listId", "");
+        return stateParams(snapshot).put("videoId", binding.request().videoId()).put("listId", "");
     }
 
     private static JSONObject stateParams(CastPlaybackSnapshot snapshot) throws JSONException {

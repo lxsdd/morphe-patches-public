@@ -13,19 +13,17 @@ public class CastLoungeSessionsTest {
         Object a = new Object(), b = new Object();
         var old = sessions.bind(a, "synthetic-route-a");
         old.device = "synthetic-device-a";
-        old.videoId = "synthetic-video-a";
-        old.cpn = "generation-a";
+        old.begin("synthetic-video-a", "generation-a", 0);
         old.ready = true;
         var replacement = sessions.bind(b, "synthetic-route-b");
-        old.videoId = "late-old-video";
-        old.cpn = "late-old-token";
+        old.begin("late-old-video", "late-old-token", 0);
         old.lastPlayback = CastPlaybackSnapshot.observe(null, "late-old-token", 0,
                 "PLAYING", "", 10, 90, 1, 1000);
         assertFalse(sessions.owns(old));
         assertNull(sessions.forChannel(a));
         assertSame(replacement, sessions.forChannel(b));
-        assertEquals("", replacement.videoId);
-        assertEquals("", replacement.cpn);
+        assertEquals("", replacement.request().videoId());
+        assertEquals("", replacement.request().token());
         assertNull(replacement.device);
         assertNull(replacement.lastPlayback);
         assertFalse(replacement.ready);
@@ -38,8 +36,7 @@ public class CastLoungeSessionsTest {
         Object channel = new Object();
         var original = sessions.bind(channel, "synthetic-route-a");
         original.initialized = true;
-        original.videoId = "video";
-        original.cpn = "generation";
+        original.begin("video", "generation", 0);
         assertSame(original, sessions.bind(channel, "synthetic-route-a"));
         var changed = sessions.bind(channel, "synthetic-route-b");
         assertNotSame(original, changed);
@@ -55,8 +52,7 @@ public class CastLoungeSessionsTest {
         var sessions = new CastLoungeSessions<Object, String>();
         var binding = sessions.bind(new Object(), "synthetic");
         assertFalse(binding.matches("", ""));
-        binding.videoId = "video";
-        binding.cpn = "token";
+        binding.begin("video", "token", 0);
         assertTrue(binding.matches("video", "token"));
         assertFalse(binding.matches("other", "token"));
         assertFalse(binding.matches("video", "other"));
@@ -67,19 +63,17 @@ public class CastLoungeSessionsTest {
         var sessions = new CastLoungeSessions<Object, String>();
         assertFalse(sessions.requests("video", "a"));
         var old = sessions.bind(new Object(), "synthetic-route-a");
-        old.videoId = "video";
-        old.cpn = "a";
+        old.begin("video", "a", 0);
         assertTrue(sessions.requests("video", "a"));
         assertTrue(sessions.requestsToken("a"));
         assertFalse(sessions.requests(null, "a"));
         assertFalse(sessions.requestsToken(null));
-        old.cpn = "b";
+        old.begin("video", "b", 0);
         assertFalse(sessions.requests("video", "a"));
         assertFalse(sessions.requestsToken("a"));
         assertTrue(sessions.requests("video", "b"));
         var replacement = sessions.bind(new Object(), "synthetic-route-b");
-        replacement.videoId = "video";
-        replacement.cpn = "c";
+        replacement.begin("video", "c", 0);
         assertFalse(sessions.requests("video", "b"));
         assertFalse(sessions.requestsToken("b"));
         assertTrue(sessions.requests("video", "c"));
@@ -102,13 +96,13 @@ public class CastLoungeSessionsTest {
         var sessions = new CastLoungeSessions<Object, String>();
         var old = sessions.bind(new Object(), "synthetic-route-a");
         old.captions = "synthetic-language";
-        old.cpn = "generation-a";
+        old.begin("video-a", "generation-a", 0);
         assertEquals("synthetic-language", sessions.captionsFor("generation-a"));
-        old.cpn = "generation-b";
+        old.begin("video-b", "generation-b", 0);
         assertEquals("", sessions.captionsFor("generation-a"));
         assertEquals("synthetic-language", sessions.captionsFor("generation-b"));
         var replacement = sessions.bind(new Object(), "synthetic-route-b");
-        replacement.cpn = "generation-c";
+        replacement.begin("video-c", "generation-c", 0);
         old.captions = "late-old-caption";
         assertEquals("", sessions.captionsFor("generation-b"));
         assertEquals("", sessions.captionsFor("generation-c"));
@@ -116,6 +110,46 @@ public class CastLoungeSessionsTest {
         assertEquals("synthetic-new-caption", sessions.captionsFor("generation-c"));
         assertTrue(sessions.clear(replacement));
         assertEquals("", sessions.captionsFor("generation-c"));
+    }
+
+    @Test public void requestPublicationKeepsVideoGenerationAndPositionTogether() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route");
+        binding.begin("first", "a", 10);
+        var captured = binding.request();
+        binding.begin("second", "b", 25);
+        assertEquals("first", captured.videoId());
+        assertEquals("a", captured.token());
+        assertEquals(10, captured.startSeconds(), 0);
+        assertFalse(sessions.requests("first", "b"));
+        assertFalse(sessions.requests("second", "a"));
+        assertTrue(sessions.requests("second", "b"));
+        assertEquals(25, binding.request().startSeconds(), 0);
+        assertNotSame(captured, binding.request());
+    }
+
+    @Test public void sameVideoMayReplayOnlyAfterItsOwnConfirmedEnd() {
+        var sessions = new CastLoungeSessions<Object, String>();
+        var binding = sessions.bind(new Object(), "synthetic-route");
+        binding.begin("video", "a", 0);
+        assertFalse(binding.acceptsVideo("video"));
+        assertTrue(binding.acceptsVideo("other"));
+        assertFalse(binding.acceptsVideo(null));
+        assertFalse(binding.acceptsVideo(""));
+        binding.lastPlayback = CastPlaybackSnapshot.observe(null, "old", 0,
+                "IDLE", "FINISHED", 100, 100, 1, 1000);
+        assertFalse(binding.acceptsVideo("video"));
+        binding.lastPlayback = CastPlaybackSnapshot.observe(null, "a", 0,
+                "PAUSED", "", 50, 100, 1, 2000);
+        assertFalse(binding.acceptsVideo("video"));
+        binding.lastPlayback = CastPlaybackSnapshot.observe(null, "a", 0,
+                "IDLE", "FINISHED", 100, 100, 1, 3000);
+        assertTrue(binding.acceptsVideo("video"));
+        binding.begin("video", "b", 0);
+        assertNull(binding.lastPlayback);
+        assertFalse(binding.acceptsVideo("video"));
+        assertFalse(sessions.requests("video", "a"));
+        assertTrue(sessions.requests("video", "b"));
     }
 
     @Test public void endReceiptTracksPendingPlaybackAndClearsOnClose() {

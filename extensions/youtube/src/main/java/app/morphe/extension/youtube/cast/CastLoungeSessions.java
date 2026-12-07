@@ -8,19 +8,29 @@ import java.util.Objects;
 
 /**
  * Identity-owned lounge bindings. The executor writes playback fields on its captured binding,
- * never on a replacement binding. Main-thread callbacks can read the volatile token and video.
+ * never on a replacement binding. Main-thread callbacks read one immutable playback request.
  */
 final class CastLoungeSessions<C, D> {
+    record Request(String videoId, String token, double startSeconds) {
+        static final Request EMPTY = new Request("", "", 0);
+
+        boolean matches(String video, String generation) {
+            return matchesToken(generation) && videoId.equals(video);
+        }
+
+        boolean matchesToken(String generation) {
+            return generation != null && !generation.isEmpty() && token.equals(generation);
+        }
+    }
+
     static final class Session<C, D> {
         final C channel;
         final String deviceId;
         D device;
         boolean initialized;
         boolean ready;
-        volatile String videoId = "";
-        volatile String cpn = "";
+        private volatile Request request = Request.EMPTY;
         volatile String captions = "";
-        double startSeconds;
         CastPlaybackSnapshot lastPlayback;
 
         Session(C channel, String deviceId) {
@@ -28,8 +38,27 @@ final class CastLoungeSessions<C, D> {
             this.deviceId = Objects.requireNonNull(deviceId);
         }
 
+        Request request() {
+            return request;
+        }
+
+        void begin(String video, String token, double start) {
+            if (video == null || video.isEmpty() || token == null || token.isEmpty()) {
+                throw new IllegalArgumentException("Invalid playback request");
+            }
+            lastPlayback = null;
+            request = new Request(video, token, start);
+        }
+
+        boolean acceptsVideo(String video) {
+            Request active = request;
+            return video != null && !video.isEmpty() && (!active.videoId().equals(video)
+                    || (lastPlayback != null && active.matchesToken(lastPlayback.generation())
+                    && lastPlayback.state() == CastPlaybackSnapshot.State.ENDED));
+        }
+
         boolean matches(String video, String token) {
-            return token != null && !token.isEmpty() && token.equals(cpn) && videoId.equals(video);
+            return request.matches(video, token);
         }
     }
 
@@ -57,23 +86,27 @@ final class CastLoungeSessions<C, D> {
     /** Captions are a binding preference, retained across its videos but not across channels. */
     String captionsFor(String token) {
         Session<C, D> active = current;
-        if (active == null || token == null || token.isEmpty() || !token.equals(active.cpn)) return "";
+        if (active == null) return "";
+        Request request = active.request();
+        if (!request.matchesToken(token)) return "";
         String captions = active.captions;
-        return owns(active) && token.equals(active.cpn) ? captions : "";
+        return owns(active) && active.request() == request ? captions : "";
     }
 
     /** The service must re-check the currently requested playback when Android delivers START. */
     boolean requests(String video, String token) {
         Session<C, D> active = current;
-        return active != null && active.matches(video, token) && owns(active)
-                && active.matches(video, token);
+        if (active == null) return false;
+        Request request = active.request();
+        return request.matches(video, token) && owns(active) && active.request() == request;
     }
 
     /** Keep a finished receiver alive for the next video only within its actual binding. */
     boolean requestsToken(String token) {
         Session<C, D> active = current;
-        return token != null && !token.isEmpty() && active != null
-                && token.equals(active.cpn) && owns(active) && token.equals(active.cpn);
+        if (active == null) return false;
+        Request request = active.request();
+        return request.matchesToken(token) && owns(active) && active.request() == request;
     }
 
     boolean owns(Session<C, D> binding) {
