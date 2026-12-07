@@ -50,6 +50,11 @@ final class CastControlQueue<T> {
         return value;
     }
 
+    /** Current explicit playback request, including initial load and pending next video. */
+    String generation() {
+        return generation;
+    }
+
     void clear() {
         generation = null;
         pending.clear();

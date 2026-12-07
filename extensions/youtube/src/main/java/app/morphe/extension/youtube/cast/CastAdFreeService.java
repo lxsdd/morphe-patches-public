@@ -90,17 +90,11 @@ public final class CastAdFreeService extends Service {
     private static volatile CastAdFreeService instance;
 
     /**
-     * The captions the app shows, or empty for none. Kept for the next videos, as the app sends them once.
-     */
-    private static volatile String captionsVssId = "";
-
-    /**
      * Shows the captions on the Cast device.
      *
      * @param vssId Captions the app shows, such as ".en", or empty for none.
      */
     static void setCaptions(String requestToken, String vssId) {
-        captionsVssId = vssId;
         CastAdFreeService service = instance;
         if (service != null) {
             service.offerCommand(requestToken, CastControlQueue.Kind.CAPTIONS, connection -> {
@@ -200,8 +194,10 @@ public final class CastAdFreeService extends Service {
         context.startForegroundService(intent);
     }
 
-    static void stop(Context context) {
-        context.startService(new Intent(context, CastAdFreeService.class).setAction(ACTION_STOP));
+    static void stop(Context context, String requestToken) {
+        if (requestToken == null || requestToken.isEmpty()) return;
+        context.startService(new Intent(context, CastAdFreeService.class).setAction(ACTION_STOP)
+                .putExtra(EXTRA_PLAYBACK_TOKEN, requestToken));
     }
 
     @Override
@@ -213,8 +209,14 @@ public final class CastAdFreeService extends Service {
                 startCast(intent);
             } else if (ACTION_PLAY.equals(action) || ACTION_PAUSE.equals(action)) {
                 setPaused(ACTION_PAUSE.equals(action));
-            } else {
+            } else if (ACTION_STOP.equals(action)) {
+                String token = intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
+                synchronized (lifecycleLock) {
+                    if (token != null && !token.equals(controls.generation())) return START_NOT_STICKY;
+                }
                 stopCast(true);
+            } else {
+                stopCast(false);
             }
         } catch (Exception ex) {
             Logger.printException(() -> "onStartCommand failure", ex);
@@ -588,7 +590,7 @@ public final class CastAdFreeService extends Service {
         CastConnection.Listener listener = createListener(owner, session, token, video, streams.title);
         listener.onVolumeStatus(castConnection);
         CastConnection.Media media = new CastConnection.Media(streams.title, thumbnailUrl(video.id()),
-                video.startSeconds(), textTracks, captionsTrackId(streams.captionsIndex(captionsVssId)));
+                video.startSeconds(), textTracks, captionsTrackId(streams.captionsIndex(CastMenuLounge.captionsFor(video.requestToken()))));
 
         // DASH plays the qualities of one codec, and adapts to the network.
         // Receivers without a DASH player get one file instead.
@@ -827,9 +829,13 @@ public final class CastAdFreeService extends Service {
      * @param stopReceiverApp If the receiver app is closed, which returns the device to its idle screen.
      */
     private void stopCast(boolean stopReceiverApp) {
+        String endedToken;
+        synchronized (lifecycleLock) {
+            endedToken = controls.generation();
+        }
         closeCast(stopReceiverApp);
         long endedEpoch = lifecycleEpoch;
-        CastMenuLounge.onCastEnded(() -> worker == null && lifecycleEpoch == endedEpoch);
+        CastMenuLounge.onCastEnded(endedToken, () -> worker == null && lifecycleEpoch == endedEpoch);
         running = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();

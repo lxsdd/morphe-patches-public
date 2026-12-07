@@ -9,6 +9,7 @@ package app.morphe.extension.youtube.cast;
 
 import android.content.Context;
 import android.os.Bundle;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
@@ -20,6 +21,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
@@ -187,28 +189,20 @@ public final class CastMenuLounge {
     /**
      * When the Cast menu of the app last closed, such as when a device was picked in it.
      */
-    private static volatile long castMenuClosedMillis;
+    private static volatile long castMenuClosedMillis = -1;
     /**
      * If the local network permission was asked for in this run of the app. Used on the main thread.
      */
     private static boolean permissionRequested;
-    /**
-     * The channel of the session of one of our screens, and the lounge device id of that screen.
-     */
+    private static final CastLoungeSessions<CloudChannelInterface, CastDeviceFinder.CastDevice>
+            sessions = new CastLoungeSessions<>();
+
+    /** Capture one binding, never combine a replacement channel with a previous playback token. */
     @Nullable
-    private static volatile CloudChannelInterface channel;
-    private static volatile String channelDeviceId = "";
-    @Nullable
-    private static volatile CastDeviceFinder.CastDevice device;
-    private static volatile String videoId = "";
-    private static volatile double startSeconds;
-    private static volatile double durationSeconds;
-    /**
-     * Client playback nonce: the id of a playback, new for each video. The app keeps the time and duration
-     * of a playback until the nonce changes.
-     */
-    private static volatile String cpn = "";
-    private static volatile CastPlaybackSnapshot lastPlayback;
+    private static CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice>
+    currentFor(Object cloudChannel) {
+        return sessions.forChannel(cloudChannel);
+    }
 
     // region Injection points
 
@@ -233,7 +227,7 @@ public final class CastMenuLounge {
         final boolean activeScan = request != null && request.getBoolean(ACTIVE_SCAN_KEY);
         Utils.runOnMainThread(() -> {
             if (scanRequested && !activeScan) {
-                castMenuClosedMillis = System.currentTimeMillis();
+                castMenuClosedMillis = SystemClock.elapsedRealtime();
             }
             scanRequested = activeScan;
             if (activeScan) {
@@ -293,9 +287,8 @@ public final class CastMenuLounge {
             if (!isOurDeviceId(deviceId)) {
                 return;
             }
-            Logger.printDebug(() -> "Session connecting to our screen: " + deviceId);
-            channel = cloudChannel;
-            channelDeviceId = deviceId;
+            sessions.bind(cloudChannel, deviceId);
+            Logger.printDebug(() -> "Session connecting to local Cast screen");
         } catch (Exception ex) {
             Logger.printException(() -> "onSessionConnect failure", ex);
         }
@@ -307,7 +300,7 @@ public final class CastMenuLounge {
      * @return If the channel is ours. The original connect is then skipped, and {@link #connect} called.
      */
     public static boolean isOurChannel(Object cloudChannel) {
-        return cloudChannel == channel;
+        return currentFor(cloudChannel) != null;
     }
 
     /**
@@ -315,14 +308,23 @@ public final class CastMenuLounge {
      */
     public static void connect(Object cloudChannel) {
         try {
-            CloudChannelInterface ours = channel;
-            if (cloudChannel != ours || ours == null) {
-                return;
-            }
-            readConnectParams(ours);
-            executor.execute(CastMenuLounge::onConnected);
+            var binding = currentFor(cloudChannel);
+            if (binding == null) return;
+            Map<String, String> original = binding.channel.patch_getConnectParams();
+            Map<String, String> params = original == null ? null : new HashMap<>(original);
+            executor.execute(() -> {
+                if (!sessions.owns(binding) || binding.initialized) return;
+                binding.initialized = true;
+                try {
+                    readConnectParams(binding, params);
+                    onConnected(binding);
+                } catch (Exception ex) {
+                    Logger.printInfo(() -> "Local Cast connection initialization failed");
+                    sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
+                }
+            });
         } catch (Exception ex) {
-            Logger.printException(() -> "connect failure", ex);
+            Logger.printInfo(() -> "Local Cast connect parameter capture failed");
         }
     }
 
@@ -332,7 +334,7 @@ public final class CastMenuLounge {
      * @return The state, or -1 for the original.
      */
     public static int state(Object cloudChannel) {
-        return cloudChannel == channel ? CHANNEL_CONNECTED : -1;
+        return currentFor(cloudChannel) != null ? CHANNEL_CONNECTED : -1;
     }
 
     /**
@@ -342,44 +344,34 @@ public final class CastMenuLounge {
      */
     @Nullable
     public static ListenableFuture<Object> send(Object cloudChannel, Enum<?> method, @Nullable Map<String, String> params) {
-        if (cloudChannel != channel) {
-            return null;
-        }
+        var binding = currentFor(cloudChannel);
+        if (binding == null) return null;
         try {
             final String name = method.name();
-            Logger.printDebug(() -> "App to device: " + name + " " + params);
+            Map<String, String> captured = params == null ? null : new HashMap<>(params);
             executor.execute(() -> {
-                if (channel == cloudChannel) {
-                    onCommand(name, params);
-                }
+                if (sessions.owns(binding) && binding.ready) onCommand(binding, name, captured);
             });
         } catch (Exception ex) {
-            Logger.printException(() -> "send failure", ex);
+            Logger.printInfo(() -> "Local Cast command capture failed");
         }
         return COMPLETED_FUTURE;
     }
 
-    /**
-     * Injection point: start of disconnecting a cloud channel.
-     *
-     * @return If the channel is ours, and the original disconnect is skipped.
-     */
+    /** Injection point: disconnect only the observed channel binding. */
     public static boolean disconnect(Object cloudChannel) {
-        if (cloudChannel != channel) {
-            return false;
-        }
+        var binding = currentFor(cloudChannel);
+        if (binding == null) return false;
+        if (!sessions.clear(binding)) return true;
         try {
-            Logger.printDebug(() -> "App disconnected from " + channelDeviceId);
-            channel = null;
-            channelDeviceId = "";
             Context context = Utils.getContext();
             if (CastAdFreeService.isRunning()) {
                 Utils.runOnMainThread(() -> {
-                    if (channel == null) CastAdFreeService.stop(context);
+                    if (sessions.current() == null) CastAdFreeService.stop(context, binding.cpn);
                 });
             }
         } catch (Exception ex) {
-            Logger.printException(() -> "disconnect failure", ex);
+            Logger.printInfo(() -> "Local Cast disconnect failed");
         }
         return true;
     }
@@ -390,15 +382,14 @@ public final class CastMenuLounge {
      * Called by the cast service when the cast ends, such as when it is stopped on the device.
      * The app then ends its session, as when a TV leaves the lounge.
      */
-    static void onCastEnded(BooleanSupplier stillEnded) {
-        CloudChannelInterface expected = channel;
-        if (expected != null) {
-            executor.execute(() -> {
-                if (channel == expected && stillEnded.getAsBoolean()) {
-                    sendToApp(expected, "SCREEN_DISCONNECTED", new JSONObject());
-                }
-            });
-        }
+    static void onCastEnded(String playbackToken, BooleanSupplier stillEnded) {
+        var binding = sessions.current();
+        if (binding == null || playbackToken == null || !playbackToken.equals(binding.cpn)) return;
+        executor.execute(() -> {
+            if (sessions.owns(binding) && playbackToken.equals(binding.cpn) && stillEnded.getAsBoolean()) {
+                sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
+            }
+        });
     }
 
     /**
@@ -406,28 +397,21 @@ public final class CastMenuLounge {
      *         video ends, so the app can cast the next one.
      */
     public static boolean isConnected() {
-        return channel != null;
+        return sessions.current() != null;
     }
 
     /**
      * Called by the cast service with each media status of the receiver.
      */
     static void onMediaStatus(JSONObject status, String expectedVideo, String expectedCpn, BooleanSupplier current) {
-        CloudChannelInterface expected = channel;
-        if (expected == null || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)) {
-            return;
-        }
+        var binding = sessions.current();
+        if (binding == null || !binding.matches(expectedVideo, expectedCpn)) return;
         executor.execute(() -> {
-            if (channel != expected || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)
-                    || !current.getAsBoolean()) {
-                return;
-            }
+            if (!sessions.owns(binding) || !binding.matches(expectedVideo, expectedCpn)
+                    || !current.getAsBoolean()) return;
             try {
                 final String playerState = status.optString("playerState");
-                // A video that is replaced by the next one also becomes idle, but it did not end.
-                if (playerState.equals("IDLE") && !status.optString("idleReason").equals("FINISHED")) {
-                    return;
-                }
+                if (playerState.equals("IDLE") && !status.optString("idleReason").equals("FINISHED")) return;
                 final double reportedTime = status.optDouble("currentTime");
                 final int state = switch (playerState) {
                     case "PLAYING" -> STATE_PLAYING;
@@ -435,42 +419,45 @@ public final class CastMenuLounge {
                     case "IDLE" -> STATE_ENDED;
                     default -> STATE_BUFFERING;
                 };
-                CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.update(lastPlayback, expectedCpn,
-                        reportedTime, startSeconds, state);
-                lastPlayback = snapshot;
+                CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.update(binding.lastPlayback, expectedCpn,
+                        reportedTime, binding.startSeconds, state);
+                binding.lastPlayback = snapshot;
                 final double currentTime = snapshot.seconds();
                 JSONObject media = status.optJSONObject("media");
                 double duration = media == null ? Double.NaN : media.optDouble("duration");
-                if (Double.isFinite(duration) && duration >= 0 && duration != durationSeconds) {
-                    // The app takes the duration of a new video from its now playing message.
-                    durationSeconds = duration;
-                    sendToApp(expected, "NOW_PLAYING", nowPlaying(currentTime, state));
+                if (Double.isFinite(duration) && duration >= 0 && duration != binding.durationSeconds) {
+                    binding.durationSeconds = duration;
+                    sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, currentTime, state));
                 }
-                if (channel == expected && expectedVideo.equals(videoId) && expectedCpn.equals(cpn)
+                if (sessions.owns(binding) && binding.matches(expectedVideo, expectedCpn)
                         && current.getAsBoolean()) {
-                    sendToApp(expected, "ON_STATE_CHANGED", stateParams(currentTime, state));
+                    sendToApp(binding, "ON_STATE_CHANGED", stateParams(binding, currentTime, state));
                 }
             } catch (JSONException ex) {
-                Logger.printException(() -> "onMediaStatus failure", ex);
+                Logger.printInfo(() -> "Local Cast media status rejected");
             }
         });
+    }
+
+    /** Read the latest preference for this exact playback, including before service startup. */
+    static String captionsFor(String token) {
+        return sessions.captionsFor(token);
     }
 
     /** Publish only confirmed receiver state on the same active lounge playback. */
     static void onVolumeStatus(CastVolumeState reported, String expectedVideo, String expectedCpn,
                                BooleanSupplier current) {
-        CloudChannelInterface expected = channel;
-        if (expected == null || !reported.complete() || !expectedVideo.equals(videoId)
-                || !expectedCpn.equals(cpn)) return;
+        var binding = sessions.current();
+        if (binding == null || !reported.complete() || !binding.matches(expectedVideo, expectedCpn)) return;
         executor.execute(() -> {
-            if (channel != expected || !expectedVideo.equals(videoId) || !expectedCpn.equals(cpn)
+            if (!sessions.owns(binding) || !binding.matches(expectedVideo, expectedCpn)
                     || !current.getAsBoolean()) return;
             try {
-                sendToApp(expected, "ON_VOLUME_CHANGED", new JSONObject()
+                sendToApp(binding, "ON_VOLUME_CHANGED", new JSONObject()
                         .put("volume", String.valueOf(reported.percent()))
                         .put("muted", String.valueOf(reported.muted())));
             } catch (JSONException ex) {
-                Logger.printException(() -> "onVolumeStatus failure", ex);
+                Logger.printInfo(() -> "Local Cast volume status rejected");
             }
         });
     }
@@ -531,7 +518,8 @@ public final class CastMenuLounge {
         if (!prune || manager == null) return;
         for (String id : devicesById.keySet()) {
             Object screen = screensById.get(id);
-            if (!seenIds.contains(id) && !id.equals(channelDeviceId) && screen != null) {
+            var active = sessions.current();
+            if (!seenIds.contains(id) && (active == null || !id.equals(active.deviceId)) && screen != null) {
                 // Remove the keepScreen admission before calling the native removal hook.
                 CastDeviceFinder.CastDevice removed = devicesById.remove(id);
                 if (removed == null) continue;
@@ -600,16 +588,10 @@ public final class CastMenuLounge {
     /**
      * Takes the video and position the app connects with, from its setPlaylist or connect parameters.
      */
-    private static void readConnectParams(CloudChannelInterface cloudChannel) throws JSONException {
-        videoId = "";
-        lastPlayback = null;
-        startSeconds = 0;
-        durationSeconds = 0;
-        @Nullable Map<String, String> params = cloudChannel.patch_getConnectParams();
-        Logger.printDebug(() -> "Connect parameters: " + (params == null ? null : params.keySet()));
-        if (params == null) {
-            return;
-        }
+    private static void readConnectParams(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            @Nullable Map<String, String> params) throws JSONException {
+        if (params == null) return;
         String id = params.get("videoId");
         String time = params.get("currentTime");
         String states = params.get("setStatesParams");
@@ -621,42 +603,36 @@ public final class CastMenuLounge {
             }
         }
         if (id != null && !id.isEmpty()) {
-            videoId = id;
-            startSeconds = parseDouble(time);
-            cpn = newCpn();
+            binding.videoId = id;
+            binding.startSeconds = CastLoungeSessions.position(time, 0);
+            binding.cpn = newCpn();
         }
     }
 
-    private static void onConnected() {
-        try {
-            @Nullable CastDeviceFinder.CastDevice found = devicesById.get(channelDeviceId);
-            if (found == null || (videoId.isEmpty() && !isPickedInCastMenu())) {
-                // A session the app restores when it starts, of the last device it was connected to.
-                Logger.printDebug(() -> "Nothing to play on " + channelDeviceId + ", disconnecting");
-                sendToApp("SCREEN_DISCONNECTED", new JSONObject());
-                return;
-            }
-            device = found;
-            JSONArray devices = new JSONArray().put(new JSONObject()
-                    .put("app", "lb-v4")
-                    .put("name", found.name())
-                    .put("id", channelDeviceId)
-                    .put("type", "LOUNGE_SCREEN")
-                    .put("clientName", "tvhtml5")
-                    .put("capabilities", ""));
-            // No queue id: with one, the app edits a queue on YouTube's servers instead of sending setPlaylist.
-            sendToApp("LOUNGE_STATUS", new JSONObject().put("devices", devices.toString()));
-            if (videoId.isEmpty()) {
-                // Picked without a video, such as on the home feed. The app sends the video that is played next.
-                Logger.printDebug(() -> "Connected to " + found.name() + " without a video");
-                sendToApp("NOW_PLAYING", new JSONObject());
-                return;
-            }
-            sendToApp("NOW_PLAYING", nowPlaying(startSeconds, STATE_BUFFERING));
-            startCast(found, videoId, startSeconds);
-        } catch (Exception ex) {
-            Logger.printException(() -> "onConnected failure", ex);
+    private static void onConnected(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding) throws JSONException {
+        if (!sessions.owns(binding)) return;
+        var found = devicesById.get(binding.deviceId);
+        if (found == null || (binding.videoId.isEmpty() && !isPickedInCastMenu())) {
+            sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
+            return;
         }
+        binding.device = found;
+        binding.ready = true;
+        JSONArray devices = new JSONArray().put(new JSONObject()
+                .put("app", "lb-v4")
+                .put("name", found.name())
+                .put("id", binding.deviceId)
+                .put("type", "LOUNGE_SCREEN")
+                .put("clientName", "tvhtml5")
+                .put("capabilities", ""));
+        sendToApp(binding, "LOUNGE_STATUS", new JSONObject().put("devices", devices.toString()));
+        if (binding.videoId.isEmpty()) {
+            sendToApp(binding, "NOW_PLAYING", new JSONObject());
+            return;
+        }
+        sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, binding.startSeconds, STATE_BUFFERING));
+        startCast(binding, found, binding.videoId, binding.startSeconds);
     }
 
     /**
@@ -670,108 +646,116 @@ public final class CastMenuLounge {
      * @return If the device of the session was just picked in the Cast menu, and the session was not restored.
      */
     private static boolean isPickedInCastMenu() {
-        return scanRequested || System.currentTimeMillis() - castMenuClosedMillis < CAST_MENU_PICK_MILLISECONDS;
+        long closed = castMenuClosedMillis;
+        long now = SystemClock.elapsedRealtime();
+        return scanRequested || (closed >= 0 && now >= closed && now - closed < CAST_MENU_PICK_MILLISECONDS);
     }
 
-    private static void onCommand(String name, @Nullable Map<String, String> params) {
+    private static void onCommand(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            String name, @Nullable Map<String, String> params) {
+        if (!sessions.owns(binding) || !binding.ready) return;
         try {
             switch (name) {
                 case "SET_PLAYLIST", "SET_VIDEO" -> {
                     String id = params == null ? null : params.get("videoId");
-                    final double time = parseDouble(params == null ? null : params.get("currentTime"));
-                    CastDeviceFinder.CastDevice castDevice = device;
-                    if (id != null && !id.isEmpty() && !id.equals(videoId) && castDevice != null) {
-                        videoId = id;
-                        startSeconds = time;
-                        durationSeconds = 0;
-                        lastPlayback = null;
-                        cpn = newCpn();
-                        startCast(castDevice, id, time);
+                    final double time = CastLoungeSessions.position(params == null ? null : params.get("currentTime"), 0);
+                    var castDevice = binding.device;
+                    if (id != null && !id.isEmpty() && !id.equals(binding.videoId) && castDevice != null) {
+                        binding.videoId = id;
+                        binding.startSeconds = time;
+                        binding.durationSeconds = 0;
+                        binding.lastPlayback = null;
+                        binding.cpn = newCpn();
+                        startCast(binding, castDevice, id, time);
                     }
-                    sendCurrentPlayback();
+                    sendCurrentPlayback(binding);
                 }
-                case "PLAY" -> CastAdFreeService.command(cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::play);
-                case "PAUSE" -> CastAdFreeService.command(cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::pause);
+                case "PLAY" -> CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::play);
+                case "PAUSE" -> CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.PLAYBACK, CastConnection::pause);
                 case "SEEK_TO" -> {
-                    final double time = parseDouble(params == null ? null : params.get("newTime"));
-                    if (Double.isFinite(time) && time >= 0) {
-                        CastAdFreeService.command(cpn, CastControlQueue.Kind.SEEK, connection -> connection.seek(time));
+                    final double time = CastLoungeSessions.position(params == null ? null : params.get("newTime"), Double.NaN);
+                    if (Double.isFinite(time)) {
+                        CastAdFreeService.command(binding.cpn, CastControlQueue.Kind.SEEK, connection -> connection.seek(time));
                     }
                 }
                 case "SET_VOLUME" -> {
-                    String volume = params == null ? null : params.get("volume");
-                    final double level = CastVolumeState.commandLevel(volume);
-                    if (!CastVolumeState.validLevel(level)) return;
-                    CastAdFreeService.setVolume(cpn, level);
+                    final double level = CastVolumeState.commandLevel(params == null ? null : params.get("volume"));
+                    if (CastVolumeState.validLevel(level)) CastAdFreeService.setVolume(binding.cpn, level);
                 }
                 case "STOP_VIDEO", "STOP" -> {
                     Context context = Utils.getContext();
-                    CloudChannelInterface expected = channel;
-                    String expectedCpn = cpn;
+                    String token = binding.cpn;
                     Utils.runOnMainThread(() -> {
-                        if (channel == expected && expected != null && expectedCpn.equals(cpn)) {
-                            CastAdFreeService.stop(context);
+                        if (sessions.owns(binding) && token.equals(binding.cpn)) {
+                            CastAdFreeService.stop(context, token);
                         }
                     });
                 }
                 case "SET_SUBTITLES_TRACK" -> {
-                    // Without a track, the app turned captions off.
-                    @Nullable String vssId = params == null ? null : params.get("vss_id");
-                    CastAdFreeService.setCaptions(cpn, vssId == null ? "" : vssId);
-                    sendToApp("ON_SUBTITLES_TRACK_CHANGED", params == null ? new JSONObject() : new JSONObject(params));
+                    String vssId = params == null ? null : params.get("vss_id");
+                    binding.captions = vssId == null ? "" : vssId;
+                    CastAdFreeService.setCaptions(binding.cpn, binding.captions);
+                    sendToApp(binding, "ON_SUBTITLES_TRACK_CHANGED", params == null ? new JSONObject() : new JSONObject(params));
                 }
-                case "GET_NOW_PLAYING" -> sendCurrentPlayback();
-                default -> Logger.printDebug(() -> "Not handled: " + name);
+                case "GET_NOW_PLAYING" -> sendCurrentPlayback(binding);
+                default -> Logger.printDebug(() -> "Unhandled local Cast command");
             }
         } catch (Exception ex) {
-            Logger.printException(() -> "onCommand failure: " + name, ex);
+            Logger.printInfo(() -> "Local Cast command rejected");
         }
     }
 
-    private static void startCast(CastDeviceFinder.CastDevice castDevice, String id, double start) {
+    private static void startCast(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            CastDeviceFinder.CastDevice castDevice, String id, double start) {
         Context context = Utils.getContext();
-        CloudChannelInterface expected = channel;
-        String expectedCpn = cpn;
+        String token = binding.cpn;
         Utils.runOnMainThread(() -> {
-            if (channel == expected && expected != null && expectedCpn.equals(cpn) && id.equals(videoId)) {
-                CastAdFreeService.start(context, castDevice, id, start, expectedCpn);
+            if (sessions.owns(binding) && binding.matches(id, token)) {
+                CastAdFreeService.start(context, castDevice, id, start, token);
             }
         });
     }
 
-    private static void sendCurrentPlayback() throws JSONException {
-        CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(lastPlayback, cpn, startSeconds, STATE_BUFFERING);
-        sendToApp("NOW_PLAYING", nowPlaying(snapshot.seconds(), snapshot.state()));
-    }
-
-    private static JSONObject nowPlaying(double time, int state) throws JSONException {
-        return stateParams(time, state).put("videoId", videoId).put("listId", "");
-    }
-
-    private static JSONObject stateParams(double time, int state) throws JSONException {
-        return new JSONObject()
-                .put("currentTime", format(time))
-                .put("duration", format(durationSeconds))
-                .put("loadedTime", format(time))
-                .put("seekableStartTime", "0")
-                .put("seekableEndTime", format(durationSeconds))
-                .put("state", String.valueOf(state))
-                .put("cpn", cpn);
-    }
-
-    private static void sendToApp(String method, JSONObject data) {
-        sendToApp(channel, method, data);
-    }
-
-    private static void sendToApp(@Nullable CloudChannelInterface cloudChannel, String method, JSONObject data) {
-        if (cloudChannel == null || cloudChannel != channel) {
+    private static void sendCurrentPlayback(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding) throws JSONException {
+        if (binding.videoId.isEmpty()) {
+            sendToApp(binding, "NOW_PLAYING", new JSONObject());
             return;
         }
+        CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(binding.lastPlayback, binding.cpn,
+                binding.startSeconds, STATE_BUFFERING);
+        sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot.seconds(), snapshot.state()));
+    }
+
+    private static JSONObject nowPlaying(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            double time, int state) throws JSONException {
+        return stateParams(binding, time, state).put("videoId", binding.videoId).put("listId", "");
+    }
+
+    private static JSONObject stateParams(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            double time, int state) throws JSONException {
+        return new JSONObject()
+                .put("currentTime", format(time))
+                .put("duration", format(binding.durationSeconds))
+                .put("loadedTime", format(time))
+                .put("seekableStartTime", "0")
+                .put("seekableEndTime", format(binding.durationSeconds))
+                .put("state", String.valueOf(state))
+                .put("cpn", binding.cpn);
+    }
+
+    private static void sendToApp(
+            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
+            String method, JSONObject data) {
+        if (!sessions.owns(binding)) return;
         try {
-            Logger.printDebug(() -> "Device to app: " + method + " " + data);
-            cloudChannel.patch_receiveMessage(method, data);
+            binding.channel.patch_receiveMessage(method, data);
         } catch (Exception ex) {
-            Logger.printException(() -> "sendToApp failure: " + method, ex);
+            Logger.printInfo(() -> "Local Cast response delivery failed");
         }
     }
 
@@ -782,18 +766,6 @@ public final class CastMenuLounge {
             nonce.append(chars.charAt(random.nextInt(chars.length())));
         }
         return nonce.toString();
-    }
-
-    private static double parseDouble(@Nullable String value) {
-        if (value == null || value.isEmpty()) {
-            return 0;
-        }
-        try {
-            return Double.parseDouble(value);
-        } catch (NumberFormatException ex) {
-            Logger.printInfo(() -> "Not a number: " + value, ex);
-            return 0;
-        }
     }
 
     private static String format(double seconds) {
