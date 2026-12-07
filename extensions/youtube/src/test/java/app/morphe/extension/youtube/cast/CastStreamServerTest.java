@@ -43,7 +43,11 @@ public class CastStreamServerTest {
         CastStreamServer server = new CastStreamServer(loopback, loopback);
         String url;
         try (server) {
-            server.put("video0/media.mp4", CastStreamServer.bytes(source, "video/mp4"));
+            var media = server.beginMedia("video0/");
+            server.put(media, "video0/media.mp4", CastStreamServer.bytes(source, "video/mp4"));
+            assertTrue(server.markAttempted(media));
+            server.confirmMedia(media);
+            server.finishPreparation(media);
             url = server.getUrl("video0/media.mp4");
             assertTrue(server.isOpen());
             assertArrayEquals(source, read(url, null, 200));
@@ -70,7 +74,10 @@ public class CastStreamServerTest {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         CastStreamServer server = new CastStreamServer(loopback, loopback);
         try (server; Socket socket = new Socket()) {
-            server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{1,2,3}, "video/mp4"));
+            var media = server.beginMedia("video0/");
+            server.put(media, "video0/media.mp4", CastStreamServer.bytes(new byte[]{1,2,3}, "video/mp4"));
+            assertTrue(server.markAttempted(media));
+            server.finishPreparation(media);
             URI endpoint = URI.create(server.getUrl("video0/media.mp4"));
             socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 2000);
             socket.setSoTimeout(2000);
@@ -81,7 +88,7 @@ public class CastStreamServerTest {
             server.close();
             assertFalse(server.isOpen());
             assertTrue(server.awaitListenerStopped(2, java.util.concurrent.TimeUnit.SECONDS));
-            server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{9}, "video/mp4"));
+            server.put(media, "video0/media.mp4", CastStreamServer.bytes(new byte[]{9}, "video/mp4"));
             assertFalse(server.isOpen());
             try {
                 assertEquals("No bytes may be served after terminal close", -1, socket.getInputStream().read());
@@ -89,16 +96,131 @@ public class CastStreamServerTest {
         }
     }
 
-    @Test public void clearRetiresOldPathWithoutClosingListener() throws Exception {
+    @Test public void successorProofRetiresOldPathAndFileButUnsentPreparationDoesNot() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        java.io.File root = java.nio.file.Files.createTempDirectory("cast-media-test").toFile();
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var first = server.beginMedia("video0/");
+            var folder = server.cacheFor(first, root);
+            var file = new java.io.File(folder, "synthetic.mp4");
+            java.nio.file.Files.write(file.toPath(), new byte[]{1,2,3});
+            server.put(first, "video0/media.mp4", CastStreamServer.file(file, "video/mp4"));
+            assertTrue(server.markAttempted(first));
+            server.confirmMedia(first);
+            server.finishPreparation(first);
+            String old = server.getUrl("video0/media.mp4");
+            var unsent = server.beginMedia("video1/");
+            var unsentFolder = server.cacheFor(unsent, root);
+            server.put(unsent, "video1/media.mp4", CastStreamServer.bytes(new byte[]{9}, "video/mp4"));
+            server.finishPreparation(unsent);
+            assertFalse(unsentFolder.exists());
+            assertArrayEquals(new byte[0], read(server.getUrl("video1/media.mp4"), null, 404));
+            assertArrayEquals(new byte[]{2,3}, read(old, "bytes=1-2", 206));
+            var successor = server.beginMedia("video2/");
+            server.put(successor, "video2/media.mp4", CastStreamServer.bytes(new byte[]{4}, "video/mp4"));
+            assertTrue(server.markAttempted(successor));
+            assertArrayEquals(new byte[]{1,2,3}, read(old, null, 200));
+            assertTrue(file.exists());
+            server.confirmMedia(successor);
+            server.finishPreparation(successor);
+            assertArrayEquals(new byte[0], read(old, null, 404));
+            awaitRemoved(folder);
+            assertTrue(server.isOpen());
+            assertArrayEquals(new byte[]{4}, read(server.getUrl("video2/media.mp4"), null, 200));
+        } finally {
+            java.nio.file.Files.deleteIfExists(root.toPath());
+        }
+    }
+
+    @Test public void uncertainGenerationsAreBoundedWithoutRevokingExposedUrls() throws Exception {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
-            server.put("video0/media.mp4", CastStreamServer.bytes(new byte[]{1}, "video/mp4"));
+            for (int i = 0; i < 3; i++) {
+                String prefix = "video" + i + "/";
+                var generation = server.beginMedia(prefix);
+                server.put(generation, prefix + "media.mp4", CastStreamServer.bytes(new byte[]{(byte)i}, "video/mp4"));
+                assertTrue(server.markAttempted(generation));
+                if (i == 0) server.confirmMedia(generation);
+                server.finishPreparation(generation);
+            }
+            try {
+                server.beginMedia("video3/");
+                fail("Unbounded uncertain media");
+            } catch (java.io.IOException expected) { }
+            for (int i = 0; i < 3; i++) {
+                assertArrayEquals(new byte[]{(byte)i}, read(server.getUrl("video" + i + "/media.mp4"), null, 200));
+            }
+        }
+    }
+
+    private static void awaitRemoved(java.io.File folder) throws Exception {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        while (folder.exists() && System.nanoTime() < deadline) Thread.sleep(5);
+        assertFalse("Retired cache still exists", folder.exists());
+    }
+
+    @Test public void inFlightReaderKeepsItsFileUntilCompletion() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        java.io.File root = java.nio.file.Files.createTempDirectory("cast-media-test").toFile();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var proceed = new java.util.concurrent.CountDownLatch(1);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var first = server.beginMedia("video0/");
+            var folder = server.cacheFor(first, root);
+            var file = new java.io.File(folder, "synthetic.mp4");
+            java.nio.file.Files.write(file.toPath(), new byte[]{1,2,3});
+            CastStreamServer.Source delegate = CastStreamServer.file(file, "video/mp4");
+            server.put(first, "video0/media.mp4", new CastStreamServer.Source() {
+                public long length() { return delegate.length(); }
+                public String contentType() { return delegate.contentType(); }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    entered.countDown();
+                    try {
+                        if (!proceed.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                            throw new java.io.IOException("Test reader timed out");
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new java.io.IOException(ex);
+                    }
+                    delegate.write(out, start, count);
+                }
+            });
+            assertTrue(server.markAttempted(first));
+            server.confirmMedia(first);
+            server.finishPreparation(first);
             String old = server.getUrl("video0/media.mp4");
-            server.clear();
+            var result = executor.submit(() -> read(old, null, 200));
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            var successor = server.beginMedia("video1/");
+            assertTrue(server.markAttempted(successor));
+            server.confirmMedia(successor);
+            server.finishPreparation(successor);
+            assertTrue(file.exists());
             assertArrayEquals(new byte[0], read(old, null, 404));
-            assertTrue(server.isOpen());
-            server.put("video1/media.mp4", CastStreamServer.bytes(new byte[]{2}, "video/mp4"));
-            assertArrayEquals(new byte[]{2}, read(server.getUrl("video1/media.mp4"), null, 200));
+            proceed.countDown();
+            assertArrayEquals(new byte[]{1,2,3}, result.get(2, java.util.concurrent.TimeUnit.SECONDS));
+            awaitRemoved(folder);
+        } finally {
+            proceed.countDown();
+            executor.shutdownNow();
+            java.nio.file.Files.deleteIfExists(root.toPath());
+        }
+    }
+
+    @Test public void teardownRetainsPreparationCacheUntilWriterReleases() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        java.io.File root = java.nio.file.Files.createTempDirectory("cast-media-test").toFile();
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
+            var generation = server.beginMedia("video0/");
+            var folder = server.cacheFor(generation, root);
+            server.close();
+            assertTrue(folder.exists());
+            assertFalse(server.markAttempted(generation));
+            server.finishPreparation(generation);
+            assertFalse(folder.exists());
+        } finally {
+            java.nio.file.Files.deleteIfExists(root.toPath());
         }
     }
 }

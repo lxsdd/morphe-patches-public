@@ -27,6 +27,9 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
+import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -89,7 +92,22 @@ final class CastStreamServer implements Closeable {
      * Random first path segment, so other devices on the network cannot guess the urls.
      */
     private final String root = "/" + UUID.randomUUID() + "/";
-    private final Map<String, Source> sources = new ConcurrentHashMap<>();
+    // Keep confirmed media and at most two uncertain successor preparations.
+    private static final int MAX_MEDIA_GENERATIONS = 3;
+    private final Map<String, MediaGeneration> generations = new HashMap<>();
+
+    static final class MediaGeneration {
+        final String prefix;
+        final Map<String, Source> sources = new HashMap<>();
+        boolean attempted;
+        boolean retired;
+        int leases = 1; // Worker preparation lease.
+        CastMediaCache cache;
+
+        MediaGeneration(String prefix) { this.prefix = prefix; }
+    }
+
+    private record SourceLease(MediaGeneration generation, Source source) { }
     private final ServerSocket serverSocket;
     private final Object listenerLifecycle = new Object();
     private final Set<Socket> activeRequests = ConcurrentHashMap.newKeySet();
@@ -113,17 +131,118 @@ final class CastStreamServer implements Closeable {
         thread.start();
     }
 
-    void put(String path, Source source) {
+    MediaGeneration beginMedia(String prefix) throws IOException {
         synchronized (listenerLifecycle) {
-            if (!closed) sources.put(path, source);
+            if (closed || generations.size() >= MAX_MEDIA_GENERATIONS
+                    || !prefix.matches("video[0-9]+/") || generations.containsKey(prefix)) {
+                throw new IOException("Media preparation unavailable");
+            }
+            MediaGeneration generation = new MediaGeneration(prefix);
+            generations.put(prefix, generation);
+            return generation;
         }
     }
 
-    /**
-     * Stops serving the media of the previous video. Requests that already started end normally.
-     */
-    void clear() {
-        sources.clear();
+    void put(MediaGeneration generation, String path, Source source) {
+        synchronized (listenerLifecycle) {
+            if (!closed && !generation.retired && generations.get(generation.prefix) == generation
+                    && path.startsWith(generation.prefix)) generation.sources.put(path, source);
+        }
+    }
+
+    /** Caller holds the preparation lease, so teardown cannot remove the directory during a write. */
+    File cacheFor(MediaGeneration generation, File root) throws IOException {
+        synchronized (listenerLifecycle) {
+            if (closed || generation.retired || generations.get(generation.prefix) != generation)
+                throw new IOException("Media preparation closed");
+            if (generation.cache == null) generation.cache = CastMediaCache.create(root);
+            return generation.cache.folder();
+        }
+    }
+
+    boolean markAttempted(MediaGeneration generation) {
+        synchronized (listenerLifecycle) {
+            if (closed || generation.retired || generations.get(generation.prefix) != generation) return false;
+            generation.attempted = true;
+            return true;
+        }
+    }
+
+    /** Only positive receiver playback proof retires previously exposed URLs. */
+    void confirmMedia(MediaGeneration generation) {
+        List<CastMediaCache> cleanup = new ArrayList<>();
+        synchronized (listenerLifecycle) {
+            if (closed || !generation.attempted || generations.get(generation.prefix) != generation) return;
+            var iterator = generations.values().iterator();
+            while (iterator.hasNext()) {
+                MediaGeneration old = iterator.next();
+                if (old == generation) continue;
+                iterator.remove();
+                retire(old, cleanup);
+            }
+        }
+        closeCaches(cleanup);
+    }
+
+    /** A preparation that never reached LOAD can be removed immediately. */
+    void finishPreparation(MediaGeneration generation) {
+        List<CastMediaCache> cleanup = new ArrayList<>();
+        synchronized (listenerLifecycle) {
+            if (!generation.attempted && generations.get(generation.prefix) == generation) {
+                generations.remove(generation.prefix);
+                retire(generation, cleanup);
+            }
+            release(generation, cleanup);
+        }
+        closeCaches(cleanup);
+    }
+
+    private static void retire(MediaGeneration generation, List<CastMediaCache> cleanup) {
+        generation.retired = true;
+        generation.sources.clear();
+        collectCache(generation, cleanup);
+    }
+
+    private static void release(MediaGeneration generation, List<CastMediaCache> cleanup) {
+        generation.leases--;
+        collectCache(generation, cleanup);
+    }
+
+    private static void collectCache(MediaGeneration generation, List<CastMediaCache> cleanup) {
+        if (generation.retired && generation.leases == 0 && generation.cache != null) {
+            cleanup.add(generation.cache);
+            generation.cache = null;
+        }
+    }
+
+    private static void closeCaches(List<CastMediaCache> cleanup) {
+        for (CastMediaCache cache : cleanup) {
+            try { cache.close(); }
+            catch (IOException ex) { Logger.printInfo(() -> "Cast media cache cleanup failed"); }
+        }
+    }
+
+    @Nullable
+    private SourceLease acquireSource(String path) {
+        synchronized (listenerLifecycle) {
+            if (closed) return null;
+            int slash = path.indexOf('/');
+            if (slash < 0) return null;
+            MediaGeneration generation = generations.get(path.substring(0, slash + 1));
+            if (generation == null || generation.retired) return null;
+            Source source = generation.sources.get(path);
+            if (source == null) return null;
+            generation.leases++;
+            return new SourceLease(generation, source);
+        }
+    }
+
+    private void releaseSource(SourceLease lease) {
+        List<CastMediaCache> cleanup = new ArrayList<>();
+        synchronized (listenerLifecycle) {
+            release(lease.generation(), cleanup);
+        }
+        closeCaches(cleanup);
     }
 
     String getUrl(String path) {
@@ -187,6 +306,7 @@ final class CastStreamServer implements Closeable {
     }
 
     private void serve(Socket socket) {
+        SourceLease lease = null;
         try (socket) {
             if (!isOpen()) return;
             BufferedReader reader = new BufferedReader(
@@ -217,13 +337,14 @@ final class CastStreamServer implements Closeable {
                 writeHead(output, "204 No Content", null, 0, null);
                 return;
             }
-            @Nullable Source source = request[1].startsWith(root)
-                    ? sources.get(request[1].substring(root.length()))
+            lease = request[1].startsWith(root)
+                    ? acquireSource(request[1].substring(root.length()))
                     : null;
-            if (source == null) {
+            if (lease == null) {
                 writeHead(output, "404 Not Found", null, 0, null);
                 return;
             }
+            Source source = lease.source();
             final boolean head = method.equals("HEAD");
             if (!head && !method.equals("GET")) {
                 writeHead(output, "405 Method Not Allowed", null, 0, null);
@@ -249,6 +370,7 @@ final class CastStreamServer implements Closeable {
             // The receiver closes connections it no longer needs, such as after seeking.
             Logger.printDebug(() -> "Cast request ended: " + ex.getMessage());
         } finally {
+            if (lease != null) releaseSource(lease);
             activeRequests.remove(socket);
         }
     }
@@ -309,10 +431,12 @@ final class CastStreamServer implements Closeable {
     @Override
     public void close() throws IOException {
         Socket[] requests;
+        List<CastMediaCache> cleanup = new ArrayList<>();
         synchronized (listenerLifecycle) {
             // Only final session teardown calls close. A transport handoff retains this instance.
             closed = true;
-            sources.clear();
+            for (MediaGeneration generation : generations.values()) retire(generation, cleanup);
+            generations.clear();
             requests = activeRequests.toArray(new Socket[0]);
         }
         try {
@@ -323,6 +447,7 @@ final class CastStreamServer implements Closeable {
             for (Socket request : requests) {
                 try { request.close(); } catch (IOException ignored) { }
             }
+            closeCaches(cleanup);
         }
     }
 

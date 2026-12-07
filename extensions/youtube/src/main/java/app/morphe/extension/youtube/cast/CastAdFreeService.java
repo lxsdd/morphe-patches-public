@@ -295,7 +295,8 @@ public final class CastAdFreeService extends Service {
     }
 
     private void runCast(Video first, InetAddress host, int port) {
-        try (CastMediaCache cache = CastMediaCache.create(new File(getCacheDir(), CAST_FOLDER))) {
+        try {
+            File cacheRoot = new File(getCacheDir(), CAST_FOLDER);
             @Nullable CastConnection castConnection = null;
             @Nullable CastStreamServer streamServer = null;
             @Nullable Video video = first;
@@ -335,8 +336,14 @@ public final class CastAdFreeService extends Service {
                 }
 
                 // Each video has its own urls, so the receiver does not reuse what it has of the previous one.
-                @Nullable CastConnection.Listener listener = loadVideo(castConnection, streamServer, streams,
-                        video, "video" + load + "/", cache.folder());
+                CastStreamServer.MediaGeneration resources = streamServer.beginMedia("video" + load + "/");
+                CastConnection.Listener listener;
+                try {
+                    listener = loadVideo(castConnection, streamServer, streams, video, resources, cacheRoot);
+                    if (listener != null) streamServer.confirmMedia(resources);
+                } finally {
+                    streamServer.finishPreparation(resources);
+                }
                 if (listener == null) {
                     // A video asked for during the load replaces the video that was loading.
                     @Nullable Video next = castConnection.isClosed() ? null : takeNext(castConnection);
@@ -573,26 +580,27 @@ public final class CastAdFreeService extends Service {
     /**
      * Loads the video and waits until it plays.
      *
-     * @param pathPrefix Prefix of the urls of the video.
+     * @param resources Generation-owned URLs and fallback cache.
      * @return The listener of the playing video, or null if the receiver does not play it,
      *         or if another video was asked for in the meantime.
      */
     @Nullable
     private CastConnection.Listener loadVideo(CastConnection castConnection, CastStreamServer streamServer,
-                                              CastStreams streams, Video video, String pathPrefix, File cacheFolder)
+                                              CastStreams streams, Video video,
+                                              CastStreamServer.MediaGeneration resources, File cacheRoot)
             throws IOException, JSONException {
         if (!isCurrentLoad(castConnection, video.requestToken())) return null;
+        String pathPrefix = resources.prefix;
         final int maxHeight = Settings.CAST_AD_FREE_QUALITY.get().maxHeight;
-        streamServer.clear();
         for (CastStreams.Stream stream : streams.streams) {
-            streamServer.put(pathPrefix + CastStreamServer.streamPath(stream.itag),
+            streamServer.put(resources, pathPrefix + CastStreamServer.streamPath(stream.itag),
                     CastStreamServer.stream(stream, streams.userAgent));
         }
         List<CastConnection.TextTrack> textTracks = new ArrayList<>();
         for (int i = 0; i < streams.captions.size(); i++) {
             CastStreams.Captions captions = streams.captions.get(i);
             String path = pathPrefix + CastStreamServer.captionsPath(i);
-            streamServer.put(path, CastStreamServer.captions(captions.url(), streams.userAgent));
+            streamServer.put(resources, path, CastStreamServer.captions(captions.url(), streams.userAgent));
             textTracks.add(new CastConnection.TextTrack(captionsTrackId(i), streamServer.getUrl(path),
                     captions.languageCode()));
         }
@@ -600,7 +608,7 @@ public final class CastAdFreeService extends Service {
             return null;
         }
         // The manifest names the streams by paths relative to itself.
-        streamServer.put(pathPrefix + CastStreamServer.MANIFEST_PATH, CastStreamServer.bytes(
+        streamServer.put(resources, pathPrefix + CastStreamServer.MANIFEST_PATH, CastStreamServer.bytes(
                 streams.dashManifest(maxHeight, Settings.CAST_AD_FREE_CODECS.get()).getBytes(StandardCharsets.UTF_8),
                 DASH_CONTENT_TYPE));
 
@@ -631,6 +639,8 @@ public final class CastAdFreeService extends Service {
 
         // DASH plays the qualities of one codec, and adapts to the network.
         // Receivers without a DASH player get one file instead.
+        if (!isCurrentLoad(castConnection, video.requestToken()) || !streamServer.markAttempted(resources))
+            return null;
         boolean playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.MANIFEST_PATH),
                 DASH_CONTENT_TYPE, media, listener,
                 () -> isCurrentLoad(castConnection, video.requestToken()));
@@ -641,7 +651,7 @@ public final class CastAdFreeService extends Service {
         }
         if (!playing && videoStream != null && audio != null) {
             Logger.printDebug(() -> "Receiver did not play DASH, casting a single file");
-            streamServer.put(pathPrefix + CastStreamServer.MP4_PATH,
+            streamServer.put(resources, pathPrefix + CastStreamServer.MP4_PATH,
                     new VirtualMp4(videoStream, audio, streams.userAgent, streams.durationSeconds));
             playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.MP4_PATH),
                     MP4_CONTENT_TYPE, media, listener,
@@ -655,7 +665,7 @@ public final class CastAdFreeService extends Service {
                 File file;
                 try {
                     file = CastMediaFile.create(streams, videoStream, audio,
-                            cacheFolder, fraction -> {
+                            streamServer.cacheFor(resources, cacheRoot), fraction -> {
                                 synchronized (lifecycleLock) {
                                     if (ownsWorker() && mediaSession == session
                                             && controls.matches(video.requestToken()) && nextVideo.get() == null) {
@@ -667,7 +677,7 @@ public final class CastAdFreeService extends Service {
                     return null;
                 }
                 if (!isCurrentLoad(castConnection, video.requestToken())) return null;
-                streamServer.put(pathPrefix + CastStreamServer.FILE_PATH,
+                streamServer.put(resources, pathPrefix + CastStreamServer.FILE_PATH,
                         CastStreamServer.file(file, MP4_CONTENT_TYPE));
                 playing = castConnection.loadAndWait(streamServer.getUrl(pathPrefix + CastStreamServer.FILE_PATH),
                         MP4_CONTENT_TYPE, media, listener,
