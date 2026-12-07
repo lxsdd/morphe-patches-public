@@ -145,13 +145,6 @@ public final class CastMenuLounge {
      */
     private static final int CHANNEL_CONNECTED = 2;
     /**
-     * Lounge player states, as in the YouTube IFrame API.
-     */
-    private static final int STATE_ENDED = 0;
-    private static final int STATE_PLAYING = 1;
-    private static final int STATE_PAUSED = 2;
-    private static final int STATE_BUFFERING = 3;
-    /**
      * Key of the discovery request of a media route provider.
      */
     private static final String ACTIVE_SCAN_KEY = "activeScan";
@@ -400,38 +393,25 @@ public final class CastMenuLounge {
         return sessions.current() != null;
     }
 
-    /**
-     * Called by the cast service with each media status of the receiver.
-     */
-    static void onMediaStatus(JSONObject status, String expectedVideo, String expectedCpn, BooleanSupplier current) {
+    /** Both UI surfaces consume the same normalized receiver observation. */
+    static void onMediaStatus(CastPlaybackSnapshot snapshot, String expectedVideo, BooleanSupplier current) {
+        String expectedCpn = snapshot.generation();
         var binding = sessions.current();
-        if (binding == null || !binding.matches(expectedVideo, expectedCpn)) return;
+        if (binding == null || !binding.matches(expectedVideo, expectedCpn)
+                || snapshot.state() == CastPlaybackSnapshot.State.STOPPED) return;
         executor.execute(() -> {
             if (!sessions.owns(binding) || !binding.matches(expectedVideo, expectedCpn)
                     || !current.getAsBoolean()) return;
             try {
-                final String playerState = status.optString("playerState");
-                if (playerState.equals("IDLE") && !status.optString("idleReason").equals("FINISHED")) return;
-                final double reportedTime = status.optDouble("currentTime");
-                final int state = switch (playerState) {
-                    case "PLAYING" -> STATE_PLAYING;
-                    case "PAUSED" -> STATE_PAUSED;
-                    case "IDLE" -> STATE_ENDED;
-                    default -> STATE_BUFFERING;
-                };
-                CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.update(binding.lastPlayback, expectedCpn,
-                        reportedTime, binding.startSeconds, state);
+                double oldDuration = binding.lastPlayback == null ? -1 : binding.lastPlayback.durationSeconds();
                 binding.lastPlayback = snapshot;
-                final double currentTime = snapshot.seconds();
-                JSONObject media = status.optJSONObject("media");
-                double duration = media == null ? Double.NaN : media.optDouble("duration");
-                if (Double.isFinite(duration) && duration >= 0 && duration != binding.durationSeconds) {
-                    binding.durationSeconds = duration;
-                    sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, currentTime, state));
+                if (snapshot.durationSeconds() >= 0 && snapshot.durationSeconds() != oldDuration
+                        && current.getAsBoolean()) {
+                    sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot));
                 }
                 if (sessions.owns(binding) && binding.matches(expectedVideo, expectedCpn)
                         && current.getAsBoolean()) {
-                    sendToApp(binding, "ON_STATE_CHANGED", stateParams(binding, currentTime, state));
+                    sendToApp(binding, "ON_STATE_CHANGED", stateParams(snapshot));
                 }
             } catch (JSONException ex) {
                 Logger.printInfo(() -> "Local Cast media status rejected");
@@ -639,7 +619,7 @@ public final class CastMenuLounge {
             sendToApp(binding, "NOW_PLAYING", new JSONObject());
             return;
         }
-        sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, binding.startSeconds, STATE_BUFFERING));
+        sendCurrentPlayback(binding);
         startCast(binding, found, binding.videoId, binding.startSeconds);
     }
 
@@ -672,7 +652,6 @@ public final class CastMenuLounge {
                     if (id != null && !id.isEmpty() && !id.equals(binding.videoId) && castDevice != null) {
                         binding.videoId = id;
                         binding.startSeconds = time;
-                        binding.durationSeconds = 0;
                         binding.lastPlayback = null;
                         binding.cpn = newCpn();
                         startCast(binding, castDevice, id, time);
@@ -733,27 +712,26 @@ public final class CastMenuLounge {
             return;
         }
         CastPlaybackSnapshot snapshot = CastPlaybackSnapshot.current(binding.lastPlayback, binding.cpn,
-                binding.startSeconds, STATE_BUFFERING);
-        sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot.seconds(), snapshot.state()));
+                binding.startSeconds, SystemClock.elapsedRealtime());
+        sendToApp(binding, "NOW_PLAYING", nowPlaying(binding, snapshot));
     }
 
     private static JSONObject nowPlaying(
             CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
-            double time, int state) throws JSONException {
-        return stateParams(binding, time, state).put("videoId", binding.videoId).put("listId", "");
+            CastPlaybackSnapshot snapshot) throws JSONException {
+        return stateParams(snapshot).put("videoId", binding.videoId).put("listId", "");
     }
 
-    private static JSONObject stateParams(
-            CastLoungeSessions.Session<CloudChannelInterface, CastDeviceFinder.CastDevice> binding,
-            double time, int state) throws JSONException {
+    private static JSONObject stateParams(CastPlaybackSnapshot snapshot) throws JSONException {
+        double duration = Math.max(0, snapshot.durationSeconds()); // Existing lounge wire convention.
         return new JSONObject()
-                .put("currentTime", format(time))
-                .put("duration", format(binding.durationSeconds))
-                .put("loadedTime", format(time))
+                .put("currentTime", format(snapshot.seconds()))
+                .put("duration", format(duration))
+                .put("loadedTime", format(snapshot.seconds()))
                 .put("seekableStartTime", "0")
-                .put("seekableEndTime", format(binding.durationSeconds))
-                .put("state", String.valueOf(state))
-                .put("cpn", binding.cpn);
+                .put("seekableEndTime", format(duration))
+                .put("state", String.valueOf(snapshot.state().loungeState()))
+                .put("cpn", snapshot.generation());
     }
 
     private static void sendToApp(

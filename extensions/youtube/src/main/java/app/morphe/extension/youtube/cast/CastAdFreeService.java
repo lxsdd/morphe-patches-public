@@ -22,6 +22,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
@@ -589,6 +590,8 @@ public final class CastAdFreeService extends Service {
 
         Thread owner = Thread.currentThread();
         CastMediaSession session;
+        CastPlaybackSnapshot initial = CastPlaybackSnapshot.initial(video.requestToken(),
+                video.startSeconds(), SystemClock.elapsedRealtime());
         Object token = new Object();
         synchronized (lifecycleLock) {
             if (!ownsWorker() || connection != castConnection) {
@@ -601,11 +604,11 @@ public final class CastAdFreeService extends Service {
             }
             activeRequestToken = video.requestToken();
             mediaControlToken = token;
-            session = new CastMediaSession(this, streams.title, createControls(owner, token));
+            session = new CastMediaSession(this, streams.title, initial, createControls(owner, token));
             mediaSession = session;
             paused = false;
         }
-        CastConnection.Listener listener = createListener(owner, session, token, video, streams.title);
+        CastConnection.Listener listener = createListener(owner, session, token, video, streams.title, initial);
         listener.onVolumeStatus(castConnection);
         CastConnection.Media media = new CastConnection.Media(streams.title, thumbnailUrl(video.id()),
                 video.startSeconds(), textTracks, captionsTrackId(streams.captionsIndex(CastMenuLounge.captionsFor(video.requestToken()))));
@@ -665,10 +668,19 @@ public final class CastAdFreeService extends Service {
         return listener;
     }
 
+    private boolean currentMediaStatus(Thread owner, CastMediaSession session, Object token, String requestToken) {
+        synchronized (lifecycleLock) {
+            return worker == owner && mediaSession == session && mediaControlToken == token
+                    && controls.matches(requestToken) && nextVideo.get() == null;
+        }
+    }
+
     private CastConnection.Listener createListener(Thread owner, CastMediaSession expectedSession,
-                                                   Object token, Video video, String title) {
+                                                   Object token, Video video, String title,
+                                                   CastPlaybackSnapshot initial) {
         return new CastConnection.Listener() {
             private boolean started;
+            private CastPlaybackSnapshot observation = initial;
 
             @Override
             public void beforeRead(CastConnection active) throws IOException, JSONException {
@@ -692,13 +704,17 @@ public final class CastAdFreeService extends Service {
             @Override
             public void onMediaStatus(JSONObject status) {
                 synchronized (lifecycleLock) {
-                    if (worker != owner || mediaSession != expectedSession) {
-                        return;
-                    }
-                    expectedSession.update(status);
-                    CastMenuLounge.onMediaStatus(status, video.id(), video.requestToken(),
-                            () -> worker == owner && mediaSession == expectedSession);
+                    if (!currentMediaStatus(owner, expectedSession, token, video.requestToken())) return;
                     String state = status.optString("playerState");
+                    JSONObject media = status.optJSONObject("media");
+                    observation = CastPlaybackSnapshot.observe(observation, video.requestToken(),
+                            video.startSeconds(), state, status.optString("idleReason"),
+                            status.optDouble("currentTime"),
+                            media == null ? Double.NaN : media.optDouble("duration"),
+                            status.optDouble("playbackRate"), SystemClock.elapsedRealtime());
+                    expectedSession.update(observation);
+                    CastMenuLounge.onMediaStatus(observation, video.id(),
+                            () -> currentMediaStatus(owner, expectedSession, token, video.requestToken()));
                     if (state.equals("PLAYING") || state.equals("PAUSED")) {
                         started = true;
                     }
@@ -718,7 +734,7 @@ public final class CastAdFreeService extends Service {
                         }
                         return;
                     }
-                    final boolean nowPaused = state.equals("PAUSED");
+                    final boolean nowPaused = observation.state() == CastPlaybackSnapshot.State.PAUSED;
                     if (started && nowPaused != paused) {
                         paused = nowPaused;
                         if (controls.matches(video.requestToken()) && nextVideo.get() == null) {
@@ -730,7 +746,7 @@ public final class CastAdFreeService extends Service {
 
             @Override
             public void onLoadFailed() {
-                if (worker == owner && mediaSession == expectedSession) {
+                if (currentMediaStatus(owner, expectedSession, token, video.requestToken())) {
                     Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
                 }
             }

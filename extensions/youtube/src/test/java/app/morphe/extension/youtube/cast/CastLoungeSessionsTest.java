@@ -19,14 +19,15 @@ public class CastLoungeSessionsTest {
         var replacement = sessions.bind(b, "synthetic-route-b");
         old.videoId = "late-old-video";
         old.cpn = "late-old-token";
-        old.durationSeconds = 90;
+        old.lastPlayback = CastPlaybackSnapshot.observe(null, "late-old-token", 0,
+                "PLAYING", "", 10, 90, 1, 1000);
         assertFalse(sessions.owns(old));
         assertNull(sessions.forChannel(a));
         assertSame(replacement, sessions.forChannel(b));
         assertEquals("", replacement.videoId);
         assertEquals("", replacement.cpn);
         assertNull(replacement.device);
-        assertEquals(0, replacement.durationSeconds, 0);
+        assertNull(replacement.lastPlayback);
         assertFalse(replacement.ready);
         assertFalse(sessions.clear(old));
         assertSame(replacement, sessions.current());

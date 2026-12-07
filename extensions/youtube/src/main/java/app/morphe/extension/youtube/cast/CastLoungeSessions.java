@@ -21,7 +21,6 @@ final class CastLoungeSessions<C, D> {
         volatile String cpn = "";
         volatile String captions = "";
         double startSeconds;
-        double durationSeconds;
         CastPlaybackSnapshot lastPlayback;
 
         Session(C channel, String deviceId) {
