@@ -498,7 +498,11 @@ public final class CastAdFreeService extends Service {
                         logHandoffRejection(CastHandoff.Rejection.LOCAL_ADDRESS_CHANGED);
                         continue;
                     }
-                    JSONObject status = candidate.reattach(expected, deadline, CastAdFreeService::logHandoffRejection);
+                    // Only the original connection's session-bound transfer announcement can
+                    // authorize probing a changed app session; not a later discovery/candidate hint.
+                    boolean originalTransferAnnounced = initialHint != null && initialHint.port() == port;
+                    JSONObject status = candidate.reattach(expected, deadline, originalTransferAnnounced,
+                            CastAdFreeService::logHandoffRejection);
                     if (status == null && ownsWorker() && deadline - System.nanoTime() > 0) {
                         CastTransferHint hint = candidate.pendingTransfer(expected);
                         if (hint != null) candidates.offerTransfer(host, hint.port());

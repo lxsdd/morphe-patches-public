@@ -371,6 +371,59 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void announcedTransferCanProveChangedAppWithoutChangingMediaOrSendingControls() throws Exception {
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("successor-app", "new-transport")));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        var proof = CastConnection.verifyExisting(w, ID, true);
+        assertNotNull(proof);
+        assertEquals("successor-app", proof.appSession());
+        assertEquals("new-transport", proof.transport());
+        assertEquals(7, proof.status().optInt("mediaSessionId"));
+        assertEquals(4, w.sent.size());
+        assertTrue(w.sent.stream().allMatch(v -> v.type().equals("CONNECT") || v.type().equals("GET_STATUS")));
+    }
+
+    @Test
+    public void changedAppRequiresOriginalAnnouncementAndExactUniqueMedia() throws Exception {
+        Wire noHint = new Wire();
+        receiver(noHint, new JSONArray().put(app("successor-app", "new-transport")));
+        assertNull(CastConnection.verifyExisting(noHint, ID));
+        assertEquals(CastHandoff.Rejection.APP_SESSION_MISMATCH, noHint.rejection);
+        assertEquals(2, noHint.sent.size());
+        for (JSONArray rows : new JSONArray[]{
+                new JSONArray().put(status(8, "synthetic-content", "PLAYING")),
+                new JSONArray().put(status(7, "foreign-content", "PLAYING")),
+                new JSONArray().put(status(7, "synthetic-content", "IDLE")),
+                new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                        .put(status(7, "synthetic-content", "PLAYING"))}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("successor-app", "new-transport")));
+            media(w, rows);
+            assertNull(CastConnection.verifyExisting(w, ID, true));
+            assertEquals(4, w.sent.size());
+        }
+        Wire extraMedia = new Wire();
+        receiver(extraMedia, new JSONArray().put(app("successor-app", "new-transport")));
+        media(extraMedia, new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                .put(status(8, "synthetic-content", "PLAYING")));
+        assertNull(CastConnection.verifyExisting(extraMedia, ID, true));
+        assertEquals(CastHandoff.Rejection.AMBIGUOUS_MEDIA, extraMedia.rejection);
+        Wire ambiguous = new Wire();
+        receiver(ambiguous, new JSONArray().put(app("successor-app", "new-transport"))
+                .put(app("other-app", "other-transport")));
+        assertNull(CastConnection.verifyExisting(ambiguous, ID, true));
+        assertEquals(2, ambiguous.sent.size());
+        Wire movedAgain = new Wire();
+        receiver(movedAgain, new JSONArray().put(app("successor-app", "new-transport")));
+        movedAgain.responses.add(frame("receiver-0", "*", RECEIVER,
+                receiver(0, new JSONArray().put(app("another-app", "new-transport")))));
+        media(movedAgain, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        assertNull(CastConnection.verifyExisting(movedAgain, ID, true));
+        assertEquals(CastHandoff.Rejection.RECEIVER_MOVED_AGAIN, movedAgain.rejection);
+    }
+
+    @Test
     public void cancellationAndUnansweredRequestDoNotAttach() throws Exception {
         Wire cancelled = new Wire();
         cancelled.live = false;

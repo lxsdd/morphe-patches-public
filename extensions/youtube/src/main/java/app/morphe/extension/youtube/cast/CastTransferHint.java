@@ -12,7 +12,9 @@ import app.morphe.extension.youtube.cast.CastChannel.CastMessage;
 
 /**
  * Platform multizone events may announce a moved playback endpoint. An event is only a
- * same-host, session-bound discovery hint; the unchanged TLS/app/media/content proof is mandatory.
+ * same-host, session-bound discovery hint. The pinned TLS peer and exact media/content proof
+ * remain mandatory; only an announcement from the previously verified connection can permit
+ * probing a unique successor application at the announced port.
  * Never log any of the values used to validate the event.
  */
 record CastTransferHint(int port) {
