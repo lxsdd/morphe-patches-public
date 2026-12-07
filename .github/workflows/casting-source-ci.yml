@@ -1,7 +1,7 @@
 name: Casting source qualification
 on:
   push:
-    branches: ['chat/official-casting-multiroom-20261202']
+    branches: ['chat/official-casting-multiroom-20261202', 'work/official-casting-multiroom-qualification']
 permissions:
   contents: read
   packages: read
