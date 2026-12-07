@@ -28,7 +28,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -169,7 +168,9 @@ public final class CastMenuLounge {
      * How long after the Cast menu closed a session that connects was started by picking its device.
      */
     private static final long CAST_MENU_PICK_MILLISECONDS = 10_000;
-    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private static final CastLoungeDispatch dispatch = new CastLoungeDispatch(
+            Executors.newSingleThreadExecutor(),
+            () -> Logger.printInfo(() -> "Local Cast dispatch failed"));
 
     @Nullable
     private static volatile ScreenManagerInterface screenManager;
@@ -305,7 +306,7 @@ public final class CastMenuLounge {
             if (binding == null) return;
             Map<String, String> original = binding.channel.patch_getConnectParams();
             Map<String, String> params = original == null ? null : new HashMap<>(original);
-            executor.execute(() -> {
+            dispatch.barrier(() -> {
                 if (!sessions.owns(binding) || binding.initialized) return;
                 binding.initialized = true;
                 try {
@@ -342,9 +343,22 @@ public final class CastMenuLounge {
         try {
             final String name = method.name();
             Map<String, String> captured = params == null ? null : new HashMap<>(params);
-            executor.execute(() -> {
+            // Validate before replacing a pending intent: invalid input must not erase a valid seek/volume.
+            if ("SEEK_TO".equals(name) && !Double.isFinite(CastLoungeSessions.position(
+                    captured == null ? null : captured.get("newTime"), Double.NaN))) return COMPLETED_FUTURE;
+            if ("SET_VOLUME".equals(name) && !CastVolumeState.validLevel(CastVolumeState.commandLevel(
+                    captured == null ? null : captured.get("volume")))) return COMPLETED_FUTURE;
+            Runnable command = () -> {
                 if (sessions.owns(binding) && binding.ready) onCommand(binding, name, captured);
-            });
+            };
+            String kind = switch (name) {
+                case "PLAY", "PAUSE" -> "playback";
+                case "SEEK_TO" -> "seek";
+                case "SET_VOLUME" -> "volume";
+                default -> null;
+            };
+            if (kind == null) dispatch.barrier(command);
+            else dispatch.latest(binding, "control", kind, command);
         } catch (Exception ex) {
             Logger.printInfo(() -> "Local Cast command capture failed");
         }
@@ -378,7 +392,7 @@ public final class CastMenuLounge {
     static void onCastEnded(String playbackToken, BooleanSupplier stillEnded) {
         var binding = sessions.current();
         if (binding == null || playbackToken == null || !playbackToken.equals(binding.cpn)) return;
-        executor.execute(() -> {
+        dispatch.barrier(() -> {
             if (sessions.owns(binding) && playbackToken.equals(binding.cpn) && stillEnded.getAsBoolean()) {
                 sendToApp(binding, "SCREEN_DISCONNECTED", new JSONObject());
             }
@@ -399,7 +413,7 @@ public final class CastMenuLounge {
         var binding = sessions.current();
         if (binding == null || !binding.matches(expectedVideo, expectedCpn)
                 || snapshot.state() == CastPlaybackSnapshot.State.STOPPED) return;
-        executor.execute(() -> {
+        Runnable publish = () -> {
             if (!sessions.owns(binding) || !binding.matches(expectedVideo, expectedCpn)
                     || !current.getAsBoolean()) return;
             try {
@@ -416,7 +430,10 @@ public final class CastMenuLounge {
             } catch (JSONException ex) {
                 Logger.printInfo(() -> "Local Cast media status rejected");
             }
-        });
+        };
+        // Preserve distinct state transitions and every explicit end-of-video event.
+        if (snapshot.state() == CastPlaybackSnapshot.State.ENDED) dispatch.barrier(publish);
+        else dispatch.latest(binding, "media:" + expectedCpn + ":" + snapshot.state(), "snapshot", publish);
     }
 
     static boolean requestsPlayback(String video, String token) {
@@ -437,7 +454,7 @@ public final class CastMenuLounge {
                                BooleanSupplier current) {
         var binding = sessions.current();
         if (binding == null || !reported.complete() || !binding.matches(expectedVideo, expectedCpn)) return;
-        executor.execute(() -> {
+        dispatch.latest(binding, "volume:" + expectedCpn, "snapshot", () -> {
             if (!sessions.owns(binding) || !binding.matches(expectedVideo, expectedCpn)
                     || !current.getAsBoolean()) return;
             try {
