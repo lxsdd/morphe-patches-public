@@ -1,0 +1,33 @@
+name: Casting source qualification
+on:
+  push:
+    branches: ['chat/official-casting-multiroom-20261202', 'work/official-casting-multiroom-qualification']
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: casting-source-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  casting-source:
+    if: github.repository == 'lxsdd/morphe-patches-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Assert exact source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test original sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew :patches:test :extensions:youtube:testDebugUnitTest :extensions:music:testDebugUnitTest --no-daemon --no-build-cache
+      - name: Build Android bundle without publication
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew :patches:buildAndroid --no-daemon --no-build-cache
