@@ -435,6 +435,54 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void terminalMediaCannotBeRevivedByLateOrForeignStatus() throws Exception {
+        var playing = status(7, "synthetic-content", "PLAYING");
+        var interrupted = status(7, "synthetic-content", "IDLE").put("idleReason", "INTERRUPTED");
+        var other = status(8, "foreign-content", "PLAYING");
+        var reused = status(7, "foreign-content", "PLAYING");
+        var observe = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(playing)),
+                7, "synthetic-content");
+        assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE, observe.disposition());
+        assertSame(playing, observe.status());
+        // A partial frame describing only a different item is not proof of takeover.
+        assertNull(CastConnection.activeMediaUpdate(media(0, new JSONArray().put(other)),
+                7, "synthetic-content"));
+        var end = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(interrupted).put(other)),
+                7, "synthetic-content");
+        assertEquals(CastConnection.ActiveMediaDisposition.TERMINAL, end.disposition());
+        assertSame(interrupted, end.status());
+        // readActive revokes the content identity before the terminal callback.
+        for (JSONObject late : new JSONObject[]{playing, interrupted, other, reused}) {
+            assertNull(CastConnection.activeMediaUpdate(media(0, new JSONArray().put(late)), 7, null));
+        }
+        var replacement = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(reused)),
+                7, "synthetic-content");
+        assertEquals(CastConnection.ActiveMediaDisposition.REPLACED, replacement.disposition());
+    }
+
+    @Test
+    public void finishedItemAllowsExplicitNextButNotStaleOrReplayedStatus() throws Exception {
+        var finished = status(7, "synthetic-content", "IDLE").put("idleReason", "FINISHED");
+        var end = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(finished)),
+                7, "synthetic-content");
+        assertEquals(CastConnection.ActiveMediaDisposition.FINISHED, end.disposition());
+        assertNull(CastConnection.activeMediaUpdate(media(0, new JSONArray().put(finished)), 7, null));
+        var next = status(8, "next-content", "PLAYING");
+        var late = status(7, "synthetic-content", "PLAYING");
+        assertNull(CastConnection.activeMediaUpdate(media(0, new JSONArray().put(late)), 8, "next-content"));
+        var update = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(late).put(next)),
+                8, "next-content");
+        assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE, update.disposition());
+        assertSame(next, update.status());
+        var partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PAUSED");
+        assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE,
+                CastConnection.activeMediaUpdate(media(0, new JSONArray().put(partial)),
+                        8, "next-content").disposition());
+        assertNull(CastConnection.activeMediaUpdate(media(0, new JSONArray().put(next).put(next)),
+                8, "next-content"));
+    }
+
+    @Test
     public void announcedTransferCanProveChangedAppWithoutChangingMediaOrSendingControls() throws Exception {
         Wire w = new Wire();
         receiver(w, new JSONArray().put(app("successor-app", "new-transport")));

@@ -713,18 +713,25 @@ final class CastConnection implements Closeable {
                         if (!fromApp(message, NAMESPACE_MEDIA)) {
                             continue;
                         }
-                        JSONObject status = activeMediaStatus(payload, mediaSessionId);
-                        if (status == null) continue;
-                        JSONObject media = status.optJSONObject("media");
-                        if (activeContentId != null && media != null && media.has("contentId")
-                                && !media.optString("contentId").equals(activeContentId)) {
+                        ActiveMediaUpdate update = activeMediaUpdate(payload, mediaSessionId, activeContentId);
+                        if (update == null) continue;
+                        if (update.disposition() == ActiveMediaDisposition.REPLACED) {
                             commandsSuspended = true;
                             return ReadEnd.TERMINAL;
                         }
-                        if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
-                            activeContentId = null; // Confirmed terminal media must not be reattached.
+                        if (update.disposition() != ActiveMediaDisposition.OBSERVE) {
+                            // A finished item may keep the app connection for the next explicit LOAD,
+                            // but neither late status nor a delayed old LOAD failure may revive it.
+                            activeContentId = null;
+                            activeLoadRequestId = -1;
                         }
-                        listener.onMediaStatus(status);
+                        if (update.disposition() == ActiveMediaDisposition.TERMINAL) {
+                            commandsSuspended = true;
+                        }
+                        listener.onMediaStatus(update.status());
+                        if (update.disposition() == ActiveMediaDisposition.TERMINAL) {
+                            return ReadEnd.TERMINAL;
+                        }
                     }
                     case "RECEIVER_STATUS" -> {
                         if (!fromReceiver(message)) {
@@ -734,7 +741,7 @@ final class CastConnection implements Closeable {
                         if (app == null || !app.optString("transportId").equals(transportId)) {
                             return handoffOrEnd();
                         }
-                        if (readVolume(payload)) listener.onVolumeStatus(this);
+                        if (readVolume(payload) && activeContentId != null) listener.onVolumeStatus(this);
                     }
                     case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
                         if (fromApp(message, NAMESPACE_MEDIA) && SENDER_ID.equals(message.getDestinationId())
@@ -777,6 +784,31 @@ final class CastConnection implements Closeable {
 
     private static boolean fromReceiver(CastMessage message) {
         return fromTransport(message, NAMESPACE_RECEIVER, RECEIVER_ID);
+    }
+
+    enum ActiveMediaDisposition { OBSERVE, FINISHED, TERMINAL, REPLACED }
+
+    record ActiveMediaUpdate(JSONObject status, ActiveMediaDisposition disposition) { }
+
+    /**
+     * A read-only status can describe an old or foreign item even on the current transport.
+     * Only the exact established media may advance playback. After its terminal observation,
+     * a new explicit LOAD (or verified handoff of live media) must establish the next identity.
+     */
+    @Nullable
+    static ActiveMediaUpdate activeMediaUpdate(JSONObject payload, int session, @Nullable String content) {
+        if (content == null) return null;
+        JSONObject status = activeMediaStatus(payload, session);
+        if (status == null) return null;
+        JSONObject media = status.optJSONObject("media");
+        if (media != null && media.has("contentId") && !content.equals(media.optString("contentId"))) {
+            return new ActiveMediaUpdate(status, ActiveMediaDisposition.REPLACED);
+        }
+        if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
+            return new ActiveMediaUpdate(status, "FINISHED".equals(status.optString("idleReason"))
+                    ? ActiveMediaDisposition.FINISHED : ActiveMediaDisposition.TERMINAL);
+        }
+        return new ActiveMediaUpdate(status, ActiveMediaDisposition.OBSERVE);
     }
 
     /** Only one unambiguous row may update a previously established media session. */
