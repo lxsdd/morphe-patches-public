@@ -461,6 +461,28 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void incompleteIdleReasonDoesNotRevokeEstablishedMedia() throws Exception {
+        for (Object reason : new Object[]{null, JSONObject.NULL, "", "UNKNOWN", 1, true}) {
+            var row = status(7, "synthetic-content", "IDLE");
+            if (reason != null) row.put("idleReason", reason);
+            var update = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(row)),
+                    7, "synthetic-content");
+            assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE, update.disposition());
+            assertSame(row, update.status());
+        }
+        for (String reason : new String[]{"CANCELLED", "INTERRUPTED", "ERROR"}) {
+            var row = status(7, "synthetic-content", "IDLE").put("idleReason", reason);
+            assertEquals(CastConnection.ActiveMediaDisposition.TERMINAL,
+                    CastConnection.activeMediaUpdate(media(0, new JSONArray().put(row)),
+                            7, "synthetic-content").disposition());
+        }
+        var playing = status(7, "synthetic-content", "PLAYING").put("idleReason", "FINISHED");
+        assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE,
+                CastConnection.activeMediaUpdate(media(0, new JSONArray().put(playing)),
+                        7, "synthetic-content").disposition());
+    }
+
+    @Test
     public void finishedItemAllowsExplicitNextButNotStaleOrReplayedStatus() throws Exception {
         var finished = status(7, "synthetic-content", "IDLE").put("idleReason", "FINISHED");
         var end = CastConnection.activeMediaUpdate(media(0, new JSONArray().put(finished)),

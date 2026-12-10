@@ -889,8 +889,8 @@ public final class CastAdFreeService extends Service {
                     if (state.equals("PLAYING") || state.equals("PAUSED")) {
                         started = true;
                     }
-                    if (started && state.equals("IDLE") && status.has("idleReason")) {
-                        final String idleReason = status.optString("idleReason");
+                    final String idleReason = status.optString("idleReason");
+                    if (started && CastPlaybackSnapshot.State.terminalState(state, idleReason) != null) {
                         // A session of the Cast menu stays connected, so the app can cast the next video.
                         if (idleReason.equals("FINISHED") && CastMenuLounge.requestsPlaybackToken(video.requestToken())) {
                             Logger.printDebug(() -> "Video finished, waiting for the next video");

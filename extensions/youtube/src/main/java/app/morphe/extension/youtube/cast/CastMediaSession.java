@@ -132,7 +132,9 @@ final class CastMediaSession {
                 .setState(state, CastPlaybackSnapshot.millis(snapshot.seconds()),
                         state == PlaybackState.STATE_PLAYING ? snapshot.rate() : 0,
                         snapshot.positionAtMillis())
-                .setActions(ACTIONS)
+                // The receiver ended this media. Do not expose play/seek actions that
+                // would address a retired identity; local Stop remains available.
+                .setActions(snapshot.state().terminal() ? PlaybackState.ACTION_STOP : ACTIONS)
                 .build());
     }
 

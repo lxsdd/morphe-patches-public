@@ -71,6 +71,33 @@ public class CastPlaybackSnapshotTest {
         assertEquals(2000, next.positionAtMillis());
     }
 
+    @Test public void incompleteIdleRowsDoNotInventEndOrResetPosition() {
+        var playing = CastPlaybackSnapshot.observe(null, "a", 0, "PLAYING", "", 80, 120, 1, 1000);
+        for (String reason : new String[]{null, "", "null", "UNKNOWN"}) {
+            var next = CastPlaybackSnapshot.observe(playing, "a", 0, "IDLE", reason,
+                    UNKNOWN, UNKNOWN, UNKNOWN, 2000);
+            assertEquals(playing, next);
+            assertNull(CastPlaybackSnapshot.State.terminalState("IDLE", reason));
+        }
+        var paused = CastPlaybackSnapshot.observe(playing, "a", 0, "PAUSED", "", 81, UNKNOWN, UNKNOWN, 2100);
+        assertEquals(paused, CastPlaybackSnapshot.observe(paused, "a", 0, "IDLE", "",
+                UNKNOWN, UNKNOWN, UNKNOWN, 2200));
+        assertNull(CastPlaybackSnapshot.State.terminalState("PLAYING", "FINISHED"));
+    }
+
+    @Test public void confirmedTerminalReasonsDisableMediaActionsAndDistinguishQueueEnd() {
+        for (String reason : new String[]{"CANCELLED", "INTERRUPTED", "ERROR"}) {
+            assertEquals(STOPPED, CastPlaybackSnapshot.State.terminalState("IDLE", reason));
+            assertEquals(STOPPED, CastPlaybackSnapshot.State.fromWire("IDLE", reason, PLAYING));
+        }
+        assertEquals(ENDED, CastPlaybackSnapshot.State.terminalState("IDLE", "FINISHED"));
+        assertTrue(ENDED.terminal());
+        assertTrue(STOPPED.terminal());
+        assertFalse(PLAYING.terminal());
+        assertFalse(PAUSED.terminal());
+        assertFalse(BUFFERING.terminal());
+    }
+
     @Test public void terminalAndBufferingStatesUseOneMapping() {
         assertEquals(BUFFERING, CastPlaybackSnapshot.State.fromWire("LOADING", "", PLAYING));
         assertEquals(ENDED, CastPlaybackSnapshot.State.fromWire("IDLE", "FINISHED", PLAYING));

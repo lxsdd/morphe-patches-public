@@ -16,9 +16,26 @@ record CastPlaybackSnapshot(String generation, double seconds, double durationSe
                 case "PLAYING" -> PLAYING;
                 case "PAUSED" -> PAUSED;
                 case "BUFFERING", "LOADING" -> BUFFERING;
-                case "IDLE" -> "FINISHED".equals(idleReason) ? ENDED : STOPPED;
+                case "IDLE" -> {
+                    State terminal = terminalState(value, idleReason);
+                    yield terminal == null ? previous : terminal;
+                }
                 default -> previous; // A partial/unknown status must not invent a state transition.
             };
+        }
+
+        /** An incomplete IDLE row is not a confirmed terminal reason. */
+        static State terminalState(String value, String idleReason) {
+            if (!"IDLE".equals(value) || idleReason == null) return null;
+            return switch (idleReason) {
+                case "FINISHED" -> ENDED;
+                case "CANCELLED", "INTERRUPTED", "ERROR" -> STOPPED;
+                default -> null;
+            };
+        }
+
+        boolean terminal() {
+            return this == ENDED || this == STOPPED;
         }
 
         int loungeState() {

@@ -804,8 +804,10 @@ final class CastConnection implements Closeable {
         if (media != null && media.has("contentId") && !content.equals(media.optString("contentId"))) {
             return new ActiveMediaUpdate(status, ActiveMediaDisposition.REPLACED);
         }
-        if ("IDLE".equals(status.optString("playerState")) && status.has("idleReason")) {
-            return new ActiveMediaUpdate(status, "FINISHED".equals(status.optString("idleReason"))
+        CastPlaybackSnapshot.State terminal = CastPlaybackSnapshot.State.terminalState(
+                status.optString("playerState"), status.optString("idleReason"));
+        if (terminal != null) {
+            return new ActiveMediaUpdate(status, terminal == CastPlaybackSnapshot.State.ENDED
                     ? ActiveMediaDisposition.FINISHED : ActiveMediaDisposition.TERMINAL);
         }
         return new ActiveMediaUpdate(status, ActiveMediaDisposition.OBSERVE);
