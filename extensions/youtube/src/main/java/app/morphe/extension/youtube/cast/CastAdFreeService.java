@@ -543,6 +543,7 @@ public final class CastAdFreeService extends Service {
             }
             verifyingHandoff = true;
             connection = null;
+            listener.onHandoffStarted();
         }
         final long started = System.nanoTime();
         Logger.printInfo(() -> "Cast handoff BEGIN server_retained=true");
@@ -834,6 +835,7 @@ public final class CastAdFreeService extends Service {
         return new CastConnection.Listener() {
             private boolean started;
             private CastPlaybackSnapshot observation = initial;
+            private final CastHandoffPresentation presentation = new CastHandoffPresentation(video.requestToken());
 
             @Override
             public void beforeRead(CastConnection active) throws IOException, JSONException {
@@ -851,6 +853,22 @@ public final class CastAdFreeService extends Service {
                             () -> worker == owner && mediaSession == expectedSession
                                     && mediaControlToken == token && connection == active
                                     && !verifyingHandoff && nextVideo.get() == null);
+                }
+            }
+
+            @Override
+            public void onHandoffStarted() {
+                synchronized (lifecycleLock) {
+                    if (!verifyingHandoff || !currentMediaStatus(owner, expectedSession, token, video.requestToken())
+                            || !presentation.enter(controls.generation())) return;
+                    try {
+                        // Freeze the last confirmed position. No synthetic receiver status is
+                        // dispatched to the lounge, and the same media session remains alive.
+                        expectedSession.reconnecting(observation);
+                        showHandoffNotification(title, video.requestToken());
+                    } catch (RuntimeException ex) {
+                        Logger.printInfo(() -> "Cast verification presentation unavailable");
+                    }
                 }
             }
 
@@ -888,7 +906,8 @@ public final class CastAdFreeService extends Service {
                         return;
                     }
                     final boolean nowPaused = observation.state() == CastPlaybackSnapshot.State.PAUSED;
-                    if (started && nowPaused != paused) {
+                    boolean restored = !verifyingHandoff && presentation.resume(controls.generation());
+                    if (restored || (started && nowPaused != paused)) {
                         paused = nowPaused;
                         if (controls.matches(video.requestToken()) && nextVideo.get() == null) {
                             showPlaybackNotification(title, video.requestToken());
@@ -1193,6 +1212,23 @@ public final class CastAdFreeService extends Service {
             builder.setStyle(new Notification.MediaStyle()
                     .setMediaSession(session.getToken())
                     .setShowActionsInCompactView(0, 1));
+        }
+        getManager().notify(NOTIFICATION_ID, builder.build());
+    }
+
+    /** Display local verification, not a claim that the receiver stopped or speakers are audible. */
+    @SuppressLint("NotificationPermission")
+    private void showHandoffNotification(String title, String token) {
+        Notification.Builder builder = createBuilder()
+                .setContentTitle(title)
+                .setContentText(str("morphe_cast_ad_free_verifying_connection", deviceName))
+                .addAction(createAction(ACTION_STOP, str("morphe_cast_ad_free_stop"), token));
+        addDashboardAction(builder);
+        CastMediaSession session = mediaSession;
+        if (session != null) {
+            builder.setStyle(new Notification.MediaStyle()
+                    .setMediaSession(session.getToken())
+                    .setShowActionsInCompactView(0));
         }
         getManager().notify(NOTIFICATION_ID, builder.build());
     }

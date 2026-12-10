@@ -57,6 +57,7 @@ In Ländern, in denen \"Fragen\" nicht verfügbar ist, werden die Zusammenfassun
   <string name="morphe_cast_ad_free_cast_menu_title">Cast-Geräte ohne Werbung im Cast-Menü anzeigen</string>
   <string name="morphe_cast_ad_free_cast_menu_summary">Listet die Cast-Geräte dieses Netzwerks ein zweites Mal im Cast-Menü als \"(keine Werbung)\" auf. Die Auswahl eines Geräts spielt das Video ohne Werbung über dieses Telefon ab</string>
   <string name="morphe_cast_ad_free_casting">Übertragung an %s</string>
+  <string name="morphe_cast_ad_free_verifying_connection">Verbindung zu %s wird geprüft</string>
   <string name="morphe_cast_ad_free_codecs_title">Video-Codecs</string>
   <string name="morphe_cast_ad_free_codecs_summary">Neuere Codecs bieten eine bessere Qualität und höhere Auflösungen, aber ältere Cast-Geräte können diese möglicherweise nicht wiedergeben</string>
   <string name="morphe_cast_ad_free_codecs_entry_h264">H.264 (alle Geräte, bis zu 1080p)</string>

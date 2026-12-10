@@ -76,6 +76,9 @@ final class CastConnection implements Closeable {
         /** Only receiver-reported volume; no optimistic command acknowledgement. */
         default void onVolumeStatus(CastConnection active) { }
 
+        /** Local connection verification is not a new receiver playback observation. */
+        default void onHandoffStarted() { }
+
         /**
          * Called on the reader thread if the receiver could not play the media.
          */

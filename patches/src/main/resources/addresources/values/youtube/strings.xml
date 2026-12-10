@@ -55,6 +55,7 @@ Second \"item\" text"</string>
     <string name="morphe_cast_ad_free_cast_menu_title">Show Cast devices without ads in the Cast menu</string>
     <string name="morphe_cast_ad_free_cast_menu_summary">Lists the Cast devices of this network a second time in the Cast menu, as \"(no ads)\". Choosing one plays the video without ads, through this phone</string>
     <string name="morphe_cast_ad_free_casting">Casting to %s</string>
+    <string name="morphe_cast_ad_free_verifying_connection">Checking connection to %s</string>
     <string name="morphe_cast_ad_free_codecs_title">Video codecs</string>
     <string name="morphe_cast_ad_free_codecs_summary">Newer codecs give better quality and higher resolutions, but older Cast devices may not play them</string>
     <string name="morphe_cast_ad_free_codecs_entry_h264">H.264 (all devices, up to 1080p)</string>

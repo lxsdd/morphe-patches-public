@@ -106,6 +106,15 @@ final class CastMediaSession {
         return session.getSessionToken();
     }
 
+    /** A local verification phase is not a receiver-reported pause or buffering event. */
+    void reconnecting(CastPlaybackSnapshot lastConfirmed) {
+        session.setPlaybackState(new PlaybackState.Builder()
+                .setState(PlaybackState.STATE_CONNECTING, CastPlaybackSnapshot.millis(lastConfirmed.seconds()), 0,
+                        lastConfirmed.positionAtMillis())
+                .setActions(PlaybackState.ACTION_STOP)
+                .build());
+    }
+
     /** Project the already normalized observation, rather than parsing the wire again. */
     void update(CastPlaybackSnapshot snapshot) {
         final long duration = CastPlaybackSnapshot.millis(snapshot.durationSeconds());
