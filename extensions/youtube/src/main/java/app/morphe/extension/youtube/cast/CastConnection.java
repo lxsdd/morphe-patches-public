@@ -659,7 +659,7 @@ final class CastConnection implements Closeable {
         }
     }
 
-    enum ReadEnd { NEXT, HANDOFF, TERMINAL }
+    enum ReadEnd { NEXT, HANDOFF, TERMINAL, FAILED }
 
     /**
      * Active playback can lose its transport without losing its media session. Only the worker
@@ -737,7 +737,7 @@ final class CastConnection implements Closeable {
                         if (fromApp(message, NAMESPACE_MEDIA) && SENDER_ID.equals(message.getDestinationId())
                                 && activeLoadRequestId >= 0 && payload.optInt("requestId", -1) == activeLoadRequestId) {
                             listener.onLoadFailed();
-                            return ReadEnd.TERMINAL;
+                            return ReadEnd.FAILED;
                         }
                     }
                     case "CLOSE" -> {
@@ -753,6 +753,7 @@ final class CastConnection implements Closeable {
             }
         } catch (JSONException ex) {
             Logger.printInfo(() -> "Invalid Cast status", ex);
+            return ReadEnd.FAILED;
         }
         return ReadEnd.TERMINAL;
     }

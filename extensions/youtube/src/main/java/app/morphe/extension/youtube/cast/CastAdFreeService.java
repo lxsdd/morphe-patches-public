@@ -159,6 +159,8 @@ public final class CastAdFreeService extends Service {
 
     @Nullable
     private volatile Thread worker;
+    // Published before the worker queues its main-thread exit. Never admit new work to this worker.
+    @Nullable private volatile CastWorkerExit pendingExit;
     private final Object lifecycleLock = new Object();
     private volatile boolean verifyingHandoff;
     private volatile long lifecycleEpoch;
@@ -204,7 +206,7 @@ public final class CastAdFreeService extends Service {
             CastConnection active = service.connection;
             CastStreamServer mediaServer = service.server;
             return CastLocalObservation.classify(
-                    owner != null && owner.isAlive() && !owner.isInterrupted(),
+                    owner != null && owner.isAlive() && !owner.isInterrupted() && service.pendingExit == null,
                     service.verifyingHandoff, service.nextVideo.get() != null,
                     mediaServer != null && mediaServer.isOpen(),
                     service.mediaControlToken != null && service.mediaSession != null,
@@ -312,7 +314,9 @@ public final class CastAdFreeService extends Service {
         synchronized (lifecycleLock) {
             CastConnection current = connection;
             Thread currentWorker = worker;
-            if (currentWorker != null && currentWorker.isAlive() && request.matchesEndpoint(castHost, castPort)
+            if (currentWorker != null && controls.matches(requestToken)) return;
+            if (currentWorker != null && currentWorker.isAlive() && pendingExit == null
+                    && request.matchesEndpoint(castHost, castPort)
                     && (verifyingHandoff || (current != null && !current.isClosed()))) {
                 if (!controls.begin(requestToken)) return; // Duplicate playback request.
                 nextVideo.set(new Video(videoId, startSeconds, requestToken));
@@ -324,7 +328,9 @@ public final class CastAdFreeService extends Service {
         }
 
         // A new cast replaces the previous one.
-        closeCast(true);
+        // A terminal worker has already stopped writing. Its remote state may be unknown:
+        // never turn that failure into an unsolicited app STOP when a new request arrives.
+        closeCast(pendingExit == null);
         running = true;
         deviceName = request.deviceName();
         castHost = host;
@@ -350,10 +356,12 @@ public final class CastAdFreeService extends Service {
     }
 
     private void runCast(Video first, InetAddress host, int port) {
+        CastWorkerExit.Failure failure = CastWorkerExit.Failure.NONE;
+        String attemptedToken = first.requestToken();
         try {
             if (!awaitTerminalCleanup()) {
                 Logger.printInfo(() -> "Cast start rejected: previous terminal STOP unconfirmed");
-                if (ownsWorker()) Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
+                failure = CastWorkerExit.Failure.FAILED;
                 return;
             }
             if (!ownsWorker()) return;
@@ -362,7 +370,25 @@ public final class CastAdFreeService extends Service {
             @Nullable CastStreamServer streamServer = null;
             @Nullable Video video = first;
             for (int load = 0; video != null && ownsWorker(); load++) {
-                CastStreams streams = CastStreams.fetch(video.id());
+                attemptedToken = video.requestToken();
+                CastStreams streams;
+                try {
+                    streams = CastStreams.fetch(video.id());
+                } catch (CastStreams.NoStreamsException | IOException ex) {
+                    // A failed fetch has not changed the receiver. A newer queued video may
+                    // still use the existing connection; do not fail it for the old video.
+                    Video next = castConnection == null || castConnection.isClosed() ? null : takeNext(castConnection);
+                    if (next != null) {
+                        video = next;
+                        continue;
+                    }
+                    if (ex instanceof CastStreams.NoStreamsException) {
+                        failure = CastWorkerExit.Failure.NO_STREAMS;
+                        Logger.printInfo(() -> "Video has no castable streams");
+                        return;
+                    }
+                    throw (IOException) ex;
+                }
                 if (!ownsWorker()) {
                     return;
                 }
@@ -412,13 +438,15 @@ public final class CastAdFreeService extends Service {
                         video = next;
                         continue;
                     }
-                    if (!Thread.currentThread().isInterrupted()) {
-                        Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
-                    }
+                    failure = CastWorkerExit.Failure.FAILED;
                     return;
                 }
                 for (;;) {
                     CastConnection.ReadEnd end = castConnection.readUntilClosed(listener);
+                    if (end == CastConnection.ReadEnd.FAILED) {
+                        failure = CastWorkerExit.Failure.FAILED;
+                        return;
+                    }
                     if (!ownsWorker() || end == CastConnection.ReadEnd.TERMINAL) {
                         return;
                     }
@@ -429,34 +457,54 @@ public final class CastAdFreeService extends Service {
                     // Keep the existing server, URLs, media session, notification and wake lock.
                     castConnection = recoverHandoff(castConnection, host, listener);
                     if (castConnection == null) {
+                        failure = CastWorkerExit.Failure.FAILED;
                         return;
                     }
                 }
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } catch (CastStreams.NoStreamsException ex) {
-            Logger.printInfo(() -> "Video cannot be cast: " + ex.getMessage());
-            Utils.showToastLong(str("morphe_cast_ad_free_no_streams"));
         } catch (IOException | JSONException ex) {
             if (!Thread.currentThread().isInterrupted()) {
                 Logger.printException(() -> "Cast failed", ex);
-                Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
+                failure = CastWorkerExit.Failure.FAILED;
             }
         } catch (Exception ex) {
             Logger.printException(() -> "runCast failure", ex);
+            failure = CastWorkerExit.Failure.FAILED;
         } finally {
-            Thread finished = Thread.currentThread();
-            Utils.runOnMainThread(() -> {
-                if (worker == finished) {
-                    stopCast(false);
-                }
-            });
+            finishWorker(attemptedToken, failure);
         }
     }
 
+    /** Publish the terminal boundary before another main-thread start can reuse this worker. */
+    private void finishWorker(String attemptedToken, CastWorkerExit.Failure failure) {
+        final CastWorkerExit exit;
+        synchronized (lifecycleLock) {
+            exit = CastWorkerExit.capture(Thread.currentThread(), worker, attemptedToken,
+                    controls.generation(), nextVideo.get() != null, failure);
+            if (exit == null) return;
+            pendingExit = exit;
+        }
+        Utils.runOnMainThread(() -> {
+            synchronized (lifecycleLock) {
+                if (instance != this || pendingExit != exit || !exit.matches(worker, controls.generation())) return;
+            }
+            // This main-thread callback must not show an old failure over a newly selected route.
+            if (CastMenuLounge.requestsPlaybackToken(exit.generation())) {
+                switch (exit.failure()) {
+                    case NO_STREAMS -> Utils.showToastLong(str("morphe_cast_ad_free_no_streams"));
+                    case FAILED -> Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
+                    case NONE -> { }
+                }
+            }
+            // Terminal/lost-identity paths deliberately perform local cleanup only.
+            stopCast(false);
+        });
+    }
+
     private boolean ownsWorker() {
-        return worker == Thread.currentThread() && !Thread.currentThread().isInterrupted();
+        return worker == Thread.currentThread() && pendingExit == null && !Thread.currentThread().isInterrupted();
     }
 
     @Nullable
@@ -775,7 +823,7 @@ public final class CastAdFreeService extends Service {
 
     private boolean currentMediaStatus(Thread owner, CastMediaSession session, Object token, String requestToken) {
         synchronized (lifecycleLock) {
-            return worker == owner && mediaSession == session && mediaControlToken == token
+            return worker == owner && pendingExit == null && mediaSession == session && mediaControlToken == token
                     && controls.matches(requestToken) && nextVideo.get() == null;
         }
     }
@@ -851,9 +899,7 @@ public final class CastAdFreeService extends Service {
 
             @Override
             public void onLoadFailed() {
-                if (currentMediaStatus(owner, expectedSession, token, video.requestToken())) {
-                    Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
-                }
+                // readUntilClosed returns FAILED; the generation-bound exit owns user feedback.
             }
 
             @Override
@@ -937,13 +983,13 @@ public final class CastAdFreeService extends Service {
 
     private void offerCommand(String requestToken, CastControlQueue.Kind kind, Command command) {
         synchronized (lifecycleLock) {
-            if (worker != null) controls.offer(requestToken, kind, command);
+            if (worker != null && pendingExit == null) controls.offer(requestToken, kind, command);
         }
     }
 
     private void offerMediaCommand(Thread owner, Object token, CastControlQueue.Kind kind, Command command) {
         synchronized (lifecycleLock) {
-            if (worker == owner && mediaControlToken == token && nextVideo.get() == null) {
+            if (worker == owner && pendingExit == null && mediaControlToken == token && nextVideo.get() == null) {
                 controls.offer(activeRequestToken, kind, command);
             }
         }
@@ -971,7 +1017,7 @@ public final class CastAdFreeService extends Service {
     private boolean setPaused(String token, boolean pause) {
         synchronized (lifecycleLock) {
             // The existing bounded mailbox also accepts intent during preparation and handoff.
-            return worker != null && controls.offer(token, CastControlQueue.Kind.PLAYBACK,
+            return worker != null && pendingExit == null && controls.offer(token, CastControlQueue.Kind.PLAYBACK,
                     pause ? CastConnection::pause : CastConnection::play);
         }
     }
@@ -1007,6 +1053,7 @@ public final class CastAdFreeService extends Service {
             controls.clear();
             thread = worker;
             worker = null;
+            pendingExit = null;
             verifyingHandoff = false;
             pendingConnection = verifyingConnection;
             verifyingConnection = null;
