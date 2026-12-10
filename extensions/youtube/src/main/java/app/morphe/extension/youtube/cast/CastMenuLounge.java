@@ -549,29 +549,21 @@ public final class CastMenuLounge {
                 return;
             }
             String endpoint = castDevice.endpointKey();
-            String id = CastDiscoveryIdentity.routeKey(castDevice.advertisedId(), endpoint, key -> {
-                CastDeviceFinder.CastDevice existing = devicesById.get(DEVICE_ID_PREFIX + key);
-                return existing == null ? null : existing.endpointKey();
-            });
+            var observations = new ArrayList<CastDiscoveryIdentity.Observation>();
+            for (var entry : devicesById.entrySet()) {
+                CastDeviceFinder.CastDevice existing = entry.getValue();
+                observations.add(new CastDiscoveryIdentity.Observation(
+                        entry.getKey().substring(DEVICE_ID_PREFIX.length()), existing.endpointKey(),
+                        existing.advertisedId(), existing.discoverySource()));
+            }
+            CastDiscoveryIdentity.RouteChoice choice = CastDiscoveryIdentity.chooseRoute(
+                    castDevice.advertisedId(), endpoint, castDevice.discoverySource(), observations);
+            if (choice == null) return; // Ambiguous partial data cannot replace a known screen.
+            String id = choice.key();
             String deviceId = DEVICE_ID_PREFIX + id;
-            if (CastDiscoveryIdentity.normalize(castDevice.advertisedId()).isEmpty()
-                    && !devicesById.containsKey(deviceId) && castDevice.discoverySource() != null
-                    && castDevice.discoverySource().complete()) {
-                var observations = new ArrayList<CastDiscoveryIdentity.Observation>();
-                for (var entry : devicesById.entrySet()) {
-                    CastDeviceFinder.CastDevice existing = entry.getValue();
-                    if (endpoint.equals(existing.endpointKey())) {
-                        observations.add(new CastDiscoveryIdentity.Observation(entry.getKey(), endpoint,
-                                existing.advertisedId(), existing.discoverySource()));
-                    }
-                }
-                String known = CastDiscoveryIdentity.knownRouteForPartial(endpoint,
-                        castDevice.discoverySource(), observations);
-                if (known != null && screensById.containsKey(known)) {
-                    // A missing TXT id must not replace the proven routing data or existing screen.
-                    seenIds.add(known);
-                    return;
-                }
+            if (choice.refreshOnly()) {
+                if (screensById.containsKey(deviceId)) seenIds.add(deviceId);
+                return;
             }
             seenIds.add(deviceId);
             CastDeviceFinder.CastDevice previous = devicesById.put(deviceId, castDevice);

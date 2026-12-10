@@ -7,6 +7,7 @@ package app.morphe.extension.youtube.cast;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.util.Locale;
+import java.util.List;
 import java.util.function.Function;
 
 /** Discovery identity is a routing hint, never receiver or active-session authentication. */
@@ -60,6 +61,63 @@ final class CastDiscoveryIdentity {
         if (match == null || normalize(match.advertisedId()).isEmpty()
                 || !source.equals(match.source())) return null;
         return match.routeKey();
+    }
+
+    record RouteChoice(String key, boolean refreshOnly) { }
+
+    /**
+     * Reconcile the current custom menu observation without changing the existing screen key.
+     * A partial-to-known promotion needs the same unique endpoint AND complete service/network
+     * provenance. This is discovery metadata only, never permission to adopt a receiver session.
+     */
+    static RouteChoice chooseRoute(String advertisedId, String endpoint, Source source, List<Observation> routes) {
+        String id = normalize(advertisedId);
+        String partialKey = "endpoint-" + endpoint;
+        Observation partial = null;
+        Observation exactKnown = null;
+        int endpointCount = 0;
+        int exactKnownCount = 0;
+        for (Observation route : routes) {
+            if (!endpoint.equals(route.endpoint())) continue;
+            endpointCount++;
+            if (partialKey.equals(route.routeKey())) partial = route;
+            if (!id.isEmpty() && id.equals(normalize(route.advertisedId()))) {
+                exactKnown = route;
+                exactKnownCount++;
+            }
+        }
+
+        if (id.isEmpty()) {
+            String known = knownRouteForPartial(endpoint, source, routes);
+            if (known != null) return new RouteChoice(known, true);
+            // An endpoint key may now carry a promoted known identity. Incomplete or
+            // ambiguous data must never overwrite that identity, even with the same key.
+            if (partial != null && !normalize(partial.advertisedId()).isEmpty()) return null;
+            return new RouteChoice(partialKey, false);
+        }
+
+        String canonical = routeKey(id, endpoint, key -> {
+            for (Observation route : routes) {
+                if (key.equals(route.routeKey())) return route.endpoint();
+            }
+            return null;
+        });
+        // Preserve the key of a promoted row, even when subsequent TXT records are complete.
+        // Never merge already distinct competing rows.
+        if (exactKnownCount == 1) return new RouteChoice(exactKnown.routeKey(), false);
+        if (exactKnownCount > 1) {
+            for (Observation route : routes) {
+                if (canonical.equals(route.routeKey()) && endpoint.equals(route.endpoint())
+                        && id.equals(normalize(route.advertisedId()))) return new RouteChoice(canonical, false);
+            }
+            return null;
+        }
+
+        if (endpointCount == 1 && partial != null && normalize(partial.advertisedId()).isEmpty()
+                && source != null && source.complete() && source.equals(partial.source())) {
+            return new RouteChoice(partialKey, false);
+        }
+        return new RouteChoice(canonical, false);
     }
 
     /**

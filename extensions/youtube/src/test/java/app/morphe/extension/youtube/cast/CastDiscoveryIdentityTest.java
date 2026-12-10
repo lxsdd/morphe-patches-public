@@ -9,6 +9,8 @@ import java.net.InetAddress;
 import java.net.Inet6Address;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.List;
+import java.util.ArrayList;
 import static org.junit.Assert.*;
 
 public class CastDiscoveryIdentityTest {
@@ -99,5 +101,83 @@ public class CastDiscoveryIdentityTest {
         byte[] address = new byte[16]; address[0] = (byte)0xfe; address[1] = (byte)0x80; address[15] = 1;
         assertNotEquals(CastDiscoveryIdentity.endpointKey(Inet6Address.getByAddress(null,address,1),8009),
                 CastDiscoveryIdentity.endpointKey(Inet6Address.getByAddress(null,address,2),8009));
+    }
+
+    private static CastDiscoveryIdentity.Source source(String network) {
+        return new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", network);
+    }
+
+    private static String reconcile(Map<String, CastDiscoveryIdentity.Observation> routes,
+                                    String id, String ep, CastDiscoveryIdentity.Source source) {
+        var choice = CastDiscoveryIdentity.chooseRoute(id, ep, source, new ArrayList<>(routes.values()));
+        if (choice == null) return null;
+        if (!choice.refreshOnly()) routes.put(choice.key(),
+                new CastDiscoveryIdentity.Observation(choice.key(), ep, id, source));
+        return choice.key();
+    }
+
+    @Test public void partialKnownPartialKeepsExactlyOneExistingScreenKey() throws Exception {
+        var routes = new HashMap<String, CastDiscoveryIdentity.Observation>();
+        String ep = endpoint(1,8009);
+        var source = source("network-a");
+        String initial = reconcile(routes, "", ep, source);
+        assertEquals("endpoint-" + ep, initial);
+        assertEquals(initial, reconcile(routes, ID, ep, source));
+        assertEquals(initial, reconcile(routes, ID, ep, source));
+        assertEquals(initial, reconcile(routes, "", ep, source));
+        assertEquals(1, routes.size());
+        assertEquals(ID, routes.get(initial).advertisedId());
+    }
+
+    @Test public void promotedRouteCannotBeDowngradedByIncompleteOrConflictingProvenance() throws Exception {
+        var routes = new HashMap<String, CastDiscoveryIdentity.Observation>();
+        String ep = endpoint(1,8009);
+        var source = source("network-a");
+        String initial = reconcile(routes, "", ep, source);
+        assertEquals(initial, reconcile(routes, ID, ep, source));
+        assertNull(reconcile(routes, "", ep, source("network-b")));
+        assertNull(reconcile(routes, "", ep, null));
+        assertEquals(ID, routes.get(initial).advertisedId());
+        String distinct = reconcile(routes, OTHER, ep, source);
+        assertNotEquals(initial, distinct);
+        assertEquals(distinct, reconcile(routes, OTHER, ep, source));
+        assertEquals(initial, reconcile(routes, ID, ep, source));
+        assertNull(reconcile(routes, "", ep, source));
+        assertEquals(2, routes.size());
+        assertEquals(ID, routes.get(initial).advertisedId());
+    }
+
+    @Test public void promotionRequiresUniqueEndpointAndCompleteExactSource() throws Exception {
+        String ep = endpoint(1,8009);
+        var source = source("network-a");
+        for (var candidate : List.of(source("network-b"),
+                new CastDiscoveryIdentity.Source("different", "_googlecast._tcp", "network-a"),
+                new CastDiscoveryIdentity.Source("synthetic-service", "_googlecast._tcp", null))) {
+            var routes = new HashMap<String, CastDiscoveryIdentity.Observation>();
+            String partial = reconcile(routes, "", ep, candidate);
+            assertNotEquals(partial, reconcile(routes, ID, ep, source));
+            assertEquals(2, routes.size());
+        }
+        var routes = new HashMap<String, CastDiscoveryIdentity.Observation>();
+        String partial = reconcile(routes, "", ep, source);
+        reconcile(routes, OTHER, ep, source("network-b"));
+        assertNotEquals(partial, reconcile(routes, ID, ep, source));
+        assertEquals(3, routes.size());
+    }
+
+    @Test public void promotedIdentityAtNewPortOrAddressRemainsSeparate() throws Exception {
+        var routes = new HashMap<String, CastDiscoveryIdentity.Observation>();
+        String ep = endpoint(1,8009);
+        var source = source("network-a");
+        String first = reconcile(routes, "", ep, source);
+        assertEquals(first, reconcile(routes, ID, ep, source));
+        String second = reconcile(routes, ID, endpoint(1,8010), source);
+        String third = reconcile(routes, ID, endpoint(2,8009), source);
+        assertNotEquals(first, second);
+        assertNotEquals(first, third);
+        assertNotEquals(second, third);
+        assertEquals(first, reconcile(routes, ID, ep, source));
+        assertEquals(second, reconcile(routes, ID, endpoint(1,8010), source));
+        assertEquals(3, routes.size());
     }
 }
