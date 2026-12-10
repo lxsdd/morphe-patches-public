@@ -32,7 +32,6 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -67,6 +66,7 @@ public final class CastAdFreeService extends Service {
     private static final String EXTRA_PLAYBACK_TOKEN = "playback_token";
     private static final String EXTRA_DEVICE_NAME = "device_name";
     private static final String EXTRA_DEVICE_ADDRESS = "device_address";
+    private static final String EXTRA_DEVICE_SCOPE_ID = "device_scope_id";
     private static final String EXTRA_DEVICE_PORT = "device_port";
     private static final String EXTRA_START_SECONDS = "start_seconds";
     private static final String DASH_CONTENT_TYPE = "application/dash+xml";
@@ -221,6 +221,7 @@ public final class CastAdFreeService extends Service {
                 .putExtra(EXTRA_PLAYBACK_TOKEN, requestToken)
                 .putExtra(EXTRA_DEVICE_NAME, device.name())
                 .putExtra(EXTRA_DEVICE_ADDRESS, device.host().getAddress())
+                .putExtra(EXTRA_DEVICE_SCOPE_ID, CastStartRequest.scopeId(device.host()))
                 .putExtra(EXTRA_DEVICE_PORT, device.port())
                 .putExtra(EXTRA_START_SECONDS, startSeconds);
         context.startForegroundService(intent);
@@ -235,13 +236,22 @@ public final class CastAdFreeService extends Service {
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         instance = this;
+        final String action;
+        final String token;
         try {
-            String action = intent == null ? null : intent.getAction();
-            String token = intent == null ? null : intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
+            action = intent == null ? null : intent.getAction();
+            token = intent == null ? null : intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
+        } catch (RuntimeException ex) {
+            // Invalid or unreadable command extras are not authority to end existing playback.
+            Logger.printInfo(() -> "Cast command rejected: invalid extras");
+            stopIfIdle(startId);
+            return START_NOT_STICKY;
+        }
+        try {
             if (ACTION_START.equals(action)) {
-                String video = intent.getStringExtra(EXTRA_VIDEO_ID);
-                if (CastMenuLounge.requestsPlayback(video, token)) {
-                    startCast(intent);
+                CastStartRequest request = readStartRequest(intent, token);
+                if (request != null && CastMenuLounge.requestsPlayback(request.videoId(), request.token())) {
+                    startCast(request);
                 } else {
                     stopIfIdle(startId);
                 }
@@ -274,21 +284,36 @@ public final class CastAdFreeService extends Service {
         stopSelf(startId);
     }
 
-    private void startCast(Intent intent) throws UnknownHostException {
-        String videoId = intent.getStringExtra(EXTRA_VIDEO_ID);
-        String requestToken = intent.getStringExtra(EXTRA_PLAYBACK_TOKEN);
-        if (requestToken == null || requestToken.isEmpty() || videoId == null || videoId.isEmpty()) return;
-        InetAddress host = InetAddress.getByAddress(intent.getByteArrayExtra(EXTRA_DEVICE_ADDRESS));
-        final int port = intent.getIntExtra(EXTRA_DEVICE_PORT, 0);
-        final double startSeconds = intent.getDoubleExtra(EXTRA_START_SECONDS, 0);
+    @Nullable
+    private static CastStartRequest readStartRequest(Intent intent, @Nullable String token) {
+        try {
+            CastStartRequest request = CastStartRequest.decode(
+                    intent.getStringExtra(EXTRA_VIDEO_ID), token, intent.getStringExtra(EXTRA_DEVICE_NAME),
+                    intent.getByteArrayExtra(EXTRA_DEVICE_ADDRESS), intent.getIntExtra(EXTRA_DEVICE_SCOPE_ID, 0),
+                    intent.getIntExtra(EXTRA_DEVICE_PORT, 0), intent.getDoubleExtra(EXTRA_START_SECONDS, 0));
+            if (request == null) Logger.printInfo(() -> "Cast start rejected: invalid request");
+            return request;
+        } catch (RuntimeException ex) {
+            // Decode all extras before closing the current session or changing its controls.
+            Logger.printInfo(() -> "Cast start rejected: invalid extras");
+            return null;
+        }
+    }
+
+    private void startCast(CastStartRequest request) {
+        String videoId = request.videoId();
+        String requestToken = request.token();
+        InetAddress host = request.host();
+        final int port = request.port();
+        final double startSeconds = request.startSeconds();
 
         // Another video on the same device is loaded into the running receiver app, which then does not
         // close and show its splash screen again.
         synchronized (lifecycleLock) {
             CastConnection current = connection;
             Thread currentWorker = worker;
-            if (currentWorker != null && currentWorker.isAlive() && host.equals(castHost)
-                    && port == castPort && (verifyingHandoff || (current != null && !current.isClosed()))) {
+            if (currentWorker != null && currentWorker.isAlive() && request.matchesEndpoint(castHost, castPort)
+                    && (verifyingHandoff || (current != null && !current.isClosed()))) {
                 if (!controls.begin(requestToken)) return; // Duplicate playback request.
                 nextVideo.set(new Video(videoId, startSeconds, requestToken));
                 if (!verifyingHandoff && current != null) {
@@ -301,7 +326,7 @@ public final class CastAdFreeService extends Service {
         // A new cast replaces the previous one.
         closeCast(true);
         running = true;
-        deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME);
+        deviceName = request.deviceName();
         castHost = host;
         castPort = port;
 
