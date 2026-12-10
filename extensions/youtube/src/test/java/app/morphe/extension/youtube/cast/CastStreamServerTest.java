@@ -222,6 +222,97 @@ public class CastStreamServerTest {
         }
     }
 
+    @Test public void terminalCancellationRevokesUpstreamAndRejectsLateAttachment() throws Exception {
+        var disconnectEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseDisconnect = new java.util.concurrent.CountDownLatch(1);
+        var disconnectDone = new java.util.concurrent.CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var upstream = new java.net.HttpURLConnection(new java.net.URL("http://127.0.0.1/")) {
+            public void connect() { }
+            public boolean usingProxy() { return false; }
+            public void disconnect() {
+                calls.incrementAndGet();
+                disconnectEntered.countDown();
+                try { releaseDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+                finally { disconnectDone.countDown(); }
+            }
+        };
+        try (Socket socket = new Socket()) {
+            var context = new CastStreamServer.RequestContext(socket);
+            context.attach(upstream);
+            context.cancel(); // Must return even while disconnect is blocked.
+            assertTrue(socket.isClosed());
+            assertTrue(disconnectEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            context.cancel();
+            try {
+                context.attach(upstream);
+                fail("Cancelled request accepted a new upstream");
+            } catch (java.io.IOException expected) { }
+            assertEquals(1, calls.get());
+        } finally {
+            releaseDisconnect.countDown();
+        }
+        assertTrue(disconnectDone.await(2, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    @Test public void terminalCloseDuringUpstreamBodyRetainsLeaseUntilRequestUnwinds() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        java.io.File root = java.nio.file.Files.createTempDirectory("cast-upstream-close").toFile();
+        try (CastStreamServer upstream = new CastStreamServer(loopback, loopback);
+             CastStreamServer downstream = new CastStreamServer(loopback, loopback);
+             Socket reader = new Socket()) {
+            var source = upstream.beginMedia("video0/");
+            upstream.put(source, "video0/body", new CastStreamServer.Source() {
+                public long length() { return 2; }
+                public String contentType() { return "video/mp4"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    out.write(1);
+                    entered.countDown();
+                    try {
+                        if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                            throw new java.io.IOException("Test source timed out");
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new java.io.IOException(ex);
+                    }
+                    out.write(2);
+                }
+            });
+            assertTrue(upstream.markAttempted(source));
+            upstream.finishPreparation(source);
+            var media = downstream.beginMedia("video0/");
+            var folder = downstream.cacheFor(media, root);
+            downstream.put(media, "video0/body", new CastStreamServer.Source() {
+                public long length() { return 2; }
+                public String contentType() { return "video/mp4"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    CastStreamServer.copyUpstream(upstream.getUrl("video0/body"), "synthetic", start, count, out, null);
+                }
+            });
+            assertTrue(downstream.markAttempted(media));
+            downstream.finishPreparation(media);
+            URI uri = URI.create(downstream.getUrl("video0/body"));
+            reader.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+            reader.getOutputStream().write(("GET " + uri.getRawPath() + " HTTP/1.1\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            downstream.close();
+            assertTrue(downstream.awaitListenerStopped(2, java.util.concurrent.TimeUnit.SECONDS));
+            // JDK/Android disconnect may wait for a read lock. Release the fixture; the
+            // request must then unwind without reopening the upstream or retaining its lease.
+            release.countDown();
+            assertTrue(downstream.awaitRequestsStopped(3, java.util.concurrent.TimeUnit.SECONDS));
+            awaitRemoved(folder);
+            assertFalse(downstream.isOpen());
+        } finally {
+            release.countDown();
+            java.nio.file.Files.deleteIfExists(root.toPath());
+        }
+    }
+
     @Test public void stableUrlServesFreshConnectionsAndRangesUntilExplicitClose() throws Exception {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         byte[] source = {1,2,3,4,5};

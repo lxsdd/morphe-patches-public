@@ -30,7 +30,6 @@ import java.util.Map;
 import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -118,7 +117,7 @@ final class CastStreamServer implements Closeable {
     private final ScheduledThreadPoolExecutor writeDeadlines;
     private final long writeTimeoutMillis;
     private final Object listenerLifecycle = new Object();
-    private final Set<Socket> activeRequests = ConcurrentHashMap.newKeySet();
+    private final Map<Socket, RequestContext> activeRequests = new ConcurrentHashMap<>();
     private final CountDownLatch listenerStopped = new CountDownLatch(1);
     private volatile boolean closed;
     private final InetAddress localAddress;
@@ -284,11 +283,76 @@ final class CastStreamServer implements Closeable {
         return listenerStopped.await(timeout, unit);
     }
 
-    private boolean registerRequest(Socket socket) {
+    private boolean registerRequest(RequestContext request) {
         synchronized (listenerLifecycle) {
             if (closed || serverSocket.isClosed()
                     || activeRequests.size() >= MAX_ACTIVE_REQUESTS) return false;
-            return activeRequests.add(socket);
+            return activeRequests.putIfAbsent(request.socket, request) == null;
+        }
+    }
+
+    /** Separate request completion from listener termination. */
+    boolean awaitRequestsStopped(long timeout, TimeUnit unit) throws InterruptedException {
+        long start = System.nanoTime();
+        long budget = unit.toNanos(timeout);
+        synchronized (listenerLifecycle) {
+            while (!activeRequests.isEmpty()) {
+                long remaining = budget - (System.nanoTime() - start);
+                if (remaining <= 0) return false;
+                TimeUnit.NANOSECONDS.timedWait(listenerLifecycle, remaining);
+            }
+            return true;
+        }
+    }
+
+    private void unregisterRequest(RequestContext request) {
+        synchronized (listenerLifecycle) {
+            activeRequests.remove(request.socket, request);
+            listenerLifecycle.notifyAll();
+        }
+    }
+
+    /**
+     * The upstream HTTP exchange belongs to exactly one downstream request, including
+     * response-header acquisition. Disconnect is best-effort: some HTTP implementations
+     * wait for a read lock. Never call it on the service or listener thread.
+     */
+    static final class RequestContext {
+        final Socket socket;
+        private boolean cancelled;
+        @Nullable private HttpURLConnection upstream;
+
+        RequestContext(Socket socket) { this.socket = socket; }
+
+        synchronized void checkOpen() throws IOException {
+            if (cancelled || socket.isClosed()) throw new IOException("Cast request cancelled");
+        }
+
+        synchronized void attach(HttpURLConnection connection) throws IOException {
+            checkOpen();
+            if (upstream != null) throw new IOException("Cast request already has upstream");
+            upstream = connection;
+        }
+
+        synchronized void detach(HttpURLConnection connection) {
+            if (upstream == connection) upstream = null;
+        }
+
+        void cancel() {
+            HttpURLConnection active;
+            synchronized (this) {
+                if (cancelled) return;
+                cancelled = true;
+                active = upstream;
+            }
+            try { socket.close(); } catch (IOException ignored) { }
+            if (active != null) {
+                // One cancellation per admitted request. There are at most 16 active
+                // requests and no further admissions after terminal server close.
+                Thread thread = new Thread(active::disconnect, "Morphe cast upstream cancel");
+                thread.setDaemon(true);
+                thread.start();
+            }
         }
     }
 
@@ -296,7 +360,8 @@ final class CastStreamServer implements Closeable {
         try {
             while (isOpen()) {
                 Socket socket = serverSocket.accept();
-                if (!CastHandoff.sameHost(client, socket.getInetAddress()) || !registerRequest(socket)) {
+                RequestContext request = new RequestContext(socket);
+                if (!CastHandoff.sameHost(client, socket.getInetAddress()) || !registerRequest(request)) {
                     // Do not queue excess sockets, block the listener on a reply, or evict active readers.
                     try { socket.close(); } catch (IOException ignored) { }
                     continue;
@@ -304,11 +369,11 @@ final class CastStreamServer implements Closeable {
                 try {
                     // SO_TIMEOUT limits reads, not writes; writes have their own deadline.
                     socket.setSoTimeout(CLIENT_TIMEOUT_MILLISECONDS);
-                    Thread thread = new Thread(() -> serve(socket), "Morphe cast request");
+                    Thread thread = new Thread(() -> serve(request), "Morphe cast request");
                     thread.setDaemon(true);
                     thread.start();
                 } catch (IOException | RuntimeException ex) {
-                    activeRequests.remove(socket);
+                    unregisterRequest(request);
                     try { socket.close(); } catch (IOException ignored) { }
                     if (isOpen()) Logger.printInfo(() -> "Cast request setup failed");
                 }
@@ -345,7 +410,8 @@ final class CastStreamServer implements Closeable {
         }
     }
 
-    private void serve(Socket socket) {
+    private void serve(RequestContext context) {
+        Socket socket = context.socket;
         SourceLease lease = null;
         try (socket) {
             if (!isOpen()) return;
@@ -374,7 +440,7 @@ final class CastStreamServer implements Closeable {
 
             if (!complete || !isOpen()) return;
             String[] request = requestLine.split(" ");
-            OutputStream output = new RequestOutput(socket);
+            OutputStream output = new RequestOutput(context);
             if (request.length < 2) {
                 return;
             }
@@ -417,7 +483,7 @@ final class CastStreamServer implements Closeable {
             Logger.printDebug(() -> "Cast request ended: " + ex.getMessage());
         } finally {
             if (lease != null) releaseSource(lease);
-            activeRequests.remove(socket);
+            unregisterRequest(context);
         }
     }
 
@@ -428,14 +494,16 @@ final class CastStreamServer implements Closeable {
      * an already completed operation, or allow a subsequent write on an expired request.
      */
     private final class RequestOutput extends OutputStream {
+        private final RequestContext context;
         private final Socket socket;
         private final OutputStream delegate;
         private final Object deadlineLock = new Object();
         private long sequence;
         private boolean expired;
 
-        RequestOutput(Socket socket) throws IOException {
-            this.socket = socket;
+        RequestOutput(RequestContext context) throws IOException {
+            this.context = context;
+            this.socket = context.socket;
             delegate = socket.getOutputStream();
         }
 
@@ -551,23 +619,21 @@ final class CastStreamServer implements Closeable {
 
     @Override
     public void close() throws IOException {
-        Socket[] requests;
+        RequestContext[] requests;
         List<CastMediaCache> cleanup = new ArrayList<>();
         synchronized (listenerLifecycle) {
             // Only final session teardown calls close. A transport handoff retains this instance.
             closed = true;
             for (MediaGeneration generation : generations.values()) retire(generation, cleanup);
             generations.clear();
-            requests = activeRequests.toArray(new Socket[0]);
+            requests = activeRequests.values().toArray(new RequestContext[0]);
         }
         try {
             serverSocket.close();
         } finally {
             // Closing a socket does not write a Cast command. Revoke pending HTTP requests and
             // release readers immediately rather than letting them linger until their timeout.
-            for (Socket request : requests) {
-                try { request.close(); } catch (IOException ignored) { }
-            }
+            for (RequestContext request : requests) request.cancel();
             writeDeadlines.shutdownNow();
             closeCaches(cleanup);
         }
@@ -728,14 +794,17 @@ final class CastStreamServer implements Closeable {
         byte[] buffer = new byte[BUFFER_SIZE];
         long position = start;
         final long end = start + count;
+        RequestContext context = output instanceof RequestOutput request ? request.context : null;
         while (position < end) {
+            if (context != null) context.checkOpen();
             final long chunkStart = position;
             final long chunkEnd = Math.min(end, position + UPSTREAM_CHUNK_BYTES);
-            HttpURLConnection connection = openUpstream(url, userAgent, position, chunkEnd - 1);
+            HttpURLConnection connection = openUpstream(url, userAgent, position, chunkEnd - 1, context);
             try (InputStream input = connection.getInputStream()) {
                 int read;
                 while (position < chunkEnd
                         && (read = input.read(buffer, 0, (int) Math.min(buffer.length, chunkEnd - position))) > 0) {
+                    if (context != null) context.checkOpen();
                     if (patcher != null) {
                         patcher.patch(buffer, read, position);
                     }
@@ -743,6 +812,7 @@ final class CastStreamServer implements Closeable {
                     position += read;
                 }
             } finally {
+                if (context != null) context.detach(connection);
                 connection.disconnect();
             }
             if (position == chunkStart) throw new IOException("Upstream stream made no progress");
@@ -750,7 +820,7 @@ final class CastStreamServer implements Closeable {
     }
 
     static byte[] readUpstream(String url, String userAgent, long start, long end) throws IOException {
-        HttpURLConnection connection = openUpstream(url, userAgent, start, end);
+        HttpURLConnection connection = openUpstream(url, userAgent, start, end, null);
         try (InputStream input = connection.getInputStream()) {
             byte[] data = new byte[(int) (end - start + 1)];
             int offset = 0;
@@ -767,18 +837,28 @@ final class CastStreamServer implements Closeable {
         }
     }
 
-    private static HttpURLConnection openUpstream(String url, String userAgent, long start, long end) throws IOException {
+    private static HttpURLConnection openUpstream(String url, String userAgent, long start, long end,
+                                                  @Nullable RequestContext context) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setConnectTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
-        connection.setReadTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
-        connection.setRequestProperty("User-Agent", userAgent);
-        connection.setRequestProperty("Range", "bytes=" + start + "-" + end);
-        final int code = connection.getResponseCode();
-        // A whole stream instead of the range only has the right bytes for a range at the start.
-        if (code != HttpURLConnection.HTTP_PARTIAL && (code != HttpURLConnection.HTTP_OK || start != 0)) {
-            connection.disconnect();
-            throw new IOException("Stream request failed with HTTP " + code);
+        boolean opened = false;
+        try {
+            connection.setConnectTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
+            connection.setReadTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
+            connection.setRequestProperty("User-Agent", userAgent);
+            connection.setRequestProperty("Range", "bytes=" + start + "-" + end);
+            if (context != null) context.attach(connection);
+            final int code = connection.getResponseCode();
+            if (context != null) context.checkOpen();
+            // A whole stream instead of the range only has the right bytes for a range at the start.
+            if (code != HttpURLConnection.HTTP_PARTIAL && (code != HttpURLConnection.HTTP_OK || start != 0))
+                throw new IOException("Stream request failed with HTTP " + code);
+            opened = true;
+            return connection;
+        } finally {
+            if (!opened) {
+                if (context != null) context.detach(connection);
+                connection.disconnect();
+            }
         }
-        return connection;
     }
 }
