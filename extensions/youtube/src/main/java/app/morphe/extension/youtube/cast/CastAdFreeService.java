@@ -87,6 +87,36 @@ public final class CastAdFreeService extends Service {
      */
     private static final long MAX_CAST_MILLISECONDS = 6 * 60 * 60 * 1000L;
 
+    // Process-wide: a new Android Service instance must not bypass an old terminal STOP.
+    private static final CastTerminalBarrier<CastConnection> terminalCleanup = new CastTerminalBarrier<>();
+
+    private static ScheduledThreadPoolExecutor terminalDeadlines() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, action -> {
+            Thread thread = new Thread(action, "Morphe cast terminal timeout");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
+
+    /** Never start a new receiver while a previous app-wide stop can still be in flight. */
+    private static boolean awaitTerminalCleanup() throws InterruptedException {
+        return terminalCleanup.await(8, TimeUnit.SECONDS, previous -> {
+            // No repeated STOP. One bounded read-only check on a new explicit start.
+            ScheduledThreadPoolExecutor deadlines = terminalDeadlines();
+            try {
+                return previous.confirmRetiredAppAbsent(deadlines,
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
+            } catch (IOException | JSONException ex) {
+                Logger.printInfo(() -> "Cast terminal proof unavailable");
+                return false;
+            } finally {
+                deadlines.shutdownNow();
+            }
+        });
+    }
+
     private static volatile boolean running;
     @Nullable
     private static volatile CastAdFreeService instance;
@@ -296,6 +326,12 @@ public final class CastAdFreeService extends Service {
 
     private void runCast(Video first, InetAddress host, int port) {
         try {
+            if (!awaitTerminalCleanup()) {
+                Logger.printInfo(() -> "Cast start rejected: previous terminal STOP unconfirmed");
+                if (ownsWorker()) Utils.showToastLong(str("morphe_cast_ad_free_failed", deviceName));
+                return;
+            }
+            if (!ownsWorker()) return;
             File cacheRoot = new File(getCacheDir(), CAST_FOLDER);
             @Nullable CastConnection castConnection = null;
             @Nullable CastStreamServer streamServer = null;
@@ -937,6 +973,7 @@ public final class CastAdFreeService extends Service {
         CastConnection pendingConnection;
         CastMediaSession session;
         CastStreamServer mediaServer;
+        CastTerminalBarrier.Ticket<CastConnection> cleanup;
         synchronized (lifecycleLock) {
             nextVideo.set(null);
             lifecycleEpoch++;
@@ -949,6 +986,11 @@ public final class CastAdFreeService extends Service {
             pendingConnection = verifyingConnection;
             verifyingConnection = null;
             castConnection = connection;
+            if (castConnection != null) castConnection.retire();
+            cleanup = stopReceiverApp && castConnection != null ? terminalCleanup.begin(castConnection) : null;
+            // An unresolved predecessor cannot be overwritten. No unregistered app STOP.
+            if (stopReceiverApp && castConnection != null && cleanup == null)
+                Logger.printInfo(() -> "Cast terminal cleanup already pending");
             connection = null;
             session = mediaSession;
             mediaSession = null;
@@ -965,14 +1007,35 @@ public final class CastAdFreeService extends Service {
 
         if (castConnection != null) {
             Utils.runOnBackgroundThread(() -> {
-                if (stopReceiverApp) {
-                    try {
-                        castConnection.stopReceiverApp();
-                    } catch (IOException | JSONException ex) {
-                        Logger.printInfo(() -> "Could not stop the receiver app", ex);
+                ScheduledThreadPoolExecutor deadlines = null;
+                boolean confirmed = false;
+                try {
+                    if (cleanup != null) {
+                        // Do not share the reader/output with the revoked worker. If it is
+                        // blocked, close without attempting STOP and leave remote state unknown.
+                        if (thread != null && thread != Thread.currentThread()) thread.join(2000);
+                        if (thread == null || !thread.isAlive()) {
+                            deadlines = terminalDeadlines();
+                            confirmed = castConnection.stopReceiverAppConfirmed(deadlines,
+                                    System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+                        }
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (IOException | JSONException ex) {
+                    Logger.printInfo(() -> "Cast terminal STOP not confirmed");
+                } finally {
+                    if (deadlines != null) deadlines.shutdownNow();
+                    // Keep the old source reachable through proof/STOP. Closing it before
+                    // the proof can itself turn a still-owned media session into an error.
+                    if (cleanup != null) closeMediaServer(mediaServer);
+                    castConnection.close();
+                    if (cleanup != null) {
+                        final boolean result = confirmed;
+                        Logger.printInfo(() -> "Cast terminal STOP confirmed=" + result);
+                        terminalCleanup.finish(cleanup, result);
                     }
                 }
-                castConnection.close();
             });
         }
 
@@ -980,13 +1043,7 @@ public final class CastAdFreeService extends Service {
             session.release();
         }
 
-        if (mediaServer != null) {
-            try {
-                mediaServer.close();
-            } catch (IOException ex) {
-                Logger.printInfo(() -> "Could not close the cast server", ex);
-            }
-        }
+        if (cleanup == null) closeMediaServer(mediaServer);
 
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
@@ -997,6 +1054,15 @@ public final class CastAdFreeService extends Service {
 
         // The worker exclusively owns and cleans its cache; a previous worker must never
         // delete files being prepared or served by a replacement session.
+    }
+
+    private static void closeMediaServer(@Nullable CastStreamServer mediaServer) {
+        if (mediaServer == null) return;
+        try {
+            mediaServer.close();
+        } catch (IOException ex) {
+            Logger.printInfo(() -> "Could not close the cast server", ex);
+        }
     }
 
     @Override

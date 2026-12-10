@@ -76,6 +76,70 @@ public class CastHandoffProtocolTest {
         w.responses.add(frame("new-transport", "sender-0", MEDIA, media(2, statuses)));
     }
 
+    private static final CastHandoff.Identity TERMINAL_ID =
+            new CastHandoff.Identity("app", 7, "synthetic-content", "new-transport");
+
+    @Test public void terminalStopRequiresCurrentMediaAndDirectedAppTermination() throws Exception {
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("app", "new-transport")));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(0, new JSONArray())));
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER, receiver(4, new JSONArray())));
+        assertTrue(CastConnection.verifyTerminalStop(w, TERMINAL_ID));
+        assertEquals(6, w.sent.size());
+        assertEquals(new Sent("receiver-0", RECEIVER, "STOP", 3), w.sent.get(4));
+        assertEquals(new Sent("receiver-0", RECEIVER, "GET_STATUS", 4), w.sent.get(5));
+    }
+
+    @Test public void terminalStopDoesNotStopForeignMediaOrChangedTransport() throws Exception {
+        Wire foreign = new Wire();
+        receiver(foreign, new JSONArray().put(app("app", "new-transport")));
+        media(foreign, new JSONArray().put(status(8, "foreign-content", "PLAYING")));
+        assertFalse(CastConnection.verifyTerminalStop(foreign, TERMINAL_ID));
+        assertTrue(foreign.sent.stream().noneMatch(sent -> "STOP".equals(sent.type())));
+        Wire moved = new Wire();
+        receiver(moved, new JSONArray().put(app("app", "changed-transport")));
+        moved.responses.add(frame("changed-transport", "sender-0", MEDIA,
+                media(2, new JSONArray().put(status(7, "synthetic-content", "PLAYING")))));
+        assertFalse(CastConnection.verifyTerminalStop(moved, TERMINAL_ID));
+        assertTrue(moved.sent.stream().noneMatch(sent -> "STOP".equals(sent.type())));
+    }
+
+    @Test public void unconfirmedTerminalStopIsNotRepeatedOrTreatedAsSuccess() throws Exception {
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("app", "new-transport")));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        w.responses.add(frame("receiver-0", "*", RECEIVER, receiver(4, new JSONArray())));
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER, receiver(99, new JSONArray())));
+        w.responses.add(frame("receiver-0", "sender-0", RECEIVER,
+                receiver(4, new JSONArray().put(app("app", "new-transport")))));
+        assertFalse(CastConnection.verifyTerminalStop(w, TERMINAL_ID));
+        assertEquals(1, w.sent.stream().filter(sent -> "STOP".equals(sent.type())).count());
+    }
+
+    @Test public void terminalStopRejectsOtherMediaSharingTheApp() throws Exception {
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("app", "new-transport")));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING"))
+                .put(status(8, "foreign-content", "PLAYING")));
+        assertFalse(CastConnection.verifyTerminalStop(w, TERMINAL_ID));
+        assertTrue(w.sent.stream().noneMatch(sent -> "STOP".equals(sent.type())));
+    }
+
+    @Test public void terminalStatusDistinguishesIdleWithoutAppsFromMalformedList() throws Exception {
+        for (boolean malformed : new boolean[]{false, true}) {
+            Wire w = new Wire();
+            receiver(w, new JSONArray().put(app("app", "new-transport")));
+            media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+            JSONObject reply = receiver(4, new JSONArray());
+            JSONObject state = reply.getJSONObject("status");
+            state.remove("applications");
+            if (malformed) state.put("applications", "invalid");
+            w.responses.add(frame("receiver-0", "sender-0", RECEIVER, reply));
+            assertEquals(!malformed, CastConnection.verifyTerminalStop(w, TERMINAL_ID));
+        }
+    }
+
     @Test
     public void reattachesWithoutLaunchingLoadingStoppingOrReplaying() throws Exception {
         Wire w = new Wire();

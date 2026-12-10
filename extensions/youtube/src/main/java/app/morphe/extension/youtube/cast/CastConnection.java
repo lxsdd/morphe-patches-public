@@ -126,6 +126,8 @@ final class CastConnection implements Closeable {
     private static final int MAX_MESSAGE_BYTES = 64 * 1024;
 
     private final SSLSocket socket;
+    // Socket.getLocalAddress() may return a wildcard after close; preserve continuity evidence.
+    private final InetAddress localAddress;
     private final DataInputStream input;
     private final DataOutputStream output;
     private final byte[] peerCertificate;
@@ -145,6 +147,9 @@ final class CastConnection implements Closeable {
     @Nullable
     private volatile String activeContentId;
     private volatile boolean commandsSuspended;
+    // Retirement revokes normal writers without waiting on the socket output monitor.
+    private volatile boolean retiring;
+    @Nullable private volatile Thread terminalWriter;
     private volatile int mediaSessionId;
     private volatile CastVolumeState volumeState = CastVolumeState.UNKNOWN;
     private volatile boolean closed;
@@ -191,6 +196,7 @@ final class CastConnection implements Closeable {
                 throw new CastHandoff.ProofFailure(CastHandoff.Rejection.TLS_PEER_CHANGED);
             }
             socket = candidate;
+            localAddress = candidate.getLocalAddress();
             input = new DataInputStream(socket.getInputStream());
             output = new DataOutputStream(socket.getOutputStream());
             peerCertificate = certificate;
@@ -257,7 +263,7 @@ final class CastConnection implements Closeable {
     }
 
     boolean canControl() {
-        return !closed && !commandsSuspended;
+        return !closed && !commandsSuspended && !retiring;
     }
 
     boolean hasControllableMedia() {
@@ -279,7 +285,7 @@ final class CastConnection implements Closeable {
      * Address of this device on the network of the Cast device.
      */
     InetAddress getLocalAddress() {
-        return socket.getLocalAddress();
+        return localAddress;
     }
 
     /**
@@ -539,17 +545,118 @@ final class CastConnection implements Closeable {
                 .put("requestId", requestId.getAndIncrement()));
     }
 
+    /** Revoke the old command path before the service publishes a successor. */
+    void retire() {
+        retiring = true;
+    }
+
     /**
-     * Closes the receiver app, which returns the device to its idle screen.
+     * Only after the old reader/loader has exited. The same transport proves current media
+     * ownership before attempting one app STOP. Local socket close alone is not confirmation.
      */
-    void stopReceiverApp() throws IOException, JSONException {
-        if (sessionId == null) {
-            return;
+    boolean stopReceiverAppConfirmed(ScheduledExecutorService deadlines, long deadlineNanos)
+            throws IOException, JSONException {
+        if (!retiring || closed || commandsSuspended || !handoffIdentity().valid()) return false;
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) return false;
+        terminalWriter = Thread.currentThread();
+        ScheduledFuture<?> timeout = deadlines.schedule(this::close, remaining, TimeUnit.NANOSECONDS);
+        try {
+            return verifyTerminalStop(terminalWire(deadlineNanos), handoffIdentity());
+        } finally {
+            terminalWriter = null;
+            timeout.cancel(false);
         }
-        sendControl(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
-                .put("type", "STOP")
-                .put("sessionId", sessionId)
-                .put("requestId", requestId.getAndIncrement()));
+    }
+
+    private HandoffWire terminalWire(long deadlineNanos) {
+        return new HandoffWire() {
+            @Override public void send(String destination, String namespace, JSONObject payload) throws IOException {
+                CastConnection.this.send(destination, namespace, payload);
+            }
+            @Override public CastMessage read() throws IOException, JSONException {
+                return CastConnection.this.read();
+            }
+            @Override public int nextRequestId() { return requestId.getAndIncrement(); }
+            @Override public boolean live() { return beforeDeadline(deadlineNanos); }
+        };
+    }
+
+    /** Test seam uses the original receiver/media verifier and the actual STOP receipt parser. */
+    static boolean verifyTerminalStop(HandoffWire wire, CastHandoff.Identity expected)
+            throws IOException, JSONException {
+        HandoffProof proof = verifyExisting(wire, expected, false, true);
+        if (proof == null || !expected.appSessionId().equals(proof.appSession())
+                || expected.transportId() == null || !expected.transportId().equals(proof.transport())
+                || !wire.live()) return false;
+        int stopRequest = wire.nextRequestId();
+        wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "STOP")
+                .put("sessionId", expected.appSessionId()).put("requestId", stopRequest));
+        // STOP may be followed by an unsolicited receiver status instead of a directed ACK.
+        // Query the full receiver status on the same connection, after the one STOP.
+        if (!wire.live()) return false;
+        int statusRequest = wire.nextRequestId();
+        wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "GET_STATUS")
+                .put("requestId", statusRequest));
+        return awaitTerminalReceipt(wire, statusRequest, expected.appSessionId());
+    }
+
+    /**
+     * No inference of termination from a timeout, broadcast, malformed status or partial
+     * media reply. Require a directed correlated full receiver status. The receiver schema
+     * permits the applications field to be absent in an idle state; distinguish absent from
+     * malformed, and require a recognizable volume object in that representation.
+     */
+    private static boolean awaitTerminalReceipt(HandoffWire wire, int request, @Nullable String oldSession)
+            throws IOException, JSONException {
+        while (wire.live()) {
+            CastMessage message = wire.read();
+            if (message == null || !fromReceiver(message) || !SENDER_ID.equals(message.getDestinationId())) continue;
+            JSONObject payload = new JSONObject(message.getPayloadUtf8());
+            if (payload.optInt("requestId", -1) != request) continue;
+            if (!"RECEIVER_STATUS".equals(payload.optString("type"))) return false;
+            JSONObject status = payload.optJSONObject("status");
+            JSONArray applications = status == null ? null : status.optJSONArray("applications");
+            if (status == null) return false;
+            if (applications == null) {
+                if (status.has("applications")) return false;
+                JSONObject volume = status.optJSONObject("volume");
+                return volume != null && (volume.opt("muted") instanceof Boolean
+                        || volume.opt("level") instanceof Number number
+                        && CastVolumeState.validLevel(number.doubleValue())) && wire.live();
+            }
+            if (oldSession == null || oldSession.isEmpty()) return applications.length() == 0 && wire.live();
+            for (int i = 0; i < applications.length(); i++) {
+                JSONObject application = applications.optJSONObject(i);
+                if (application == null || !(application.opt("sessionId") instanceof String session)
+                        || session.isEmpty() || oldSession.equals(session)) return false;
+            }
+            return wire.live();
+        }
+        return false;
+    }
+
+    /**
+     * A later deliberate start may recheck an unconfirmed retirement using only the
+     * original endpoint, exact continuity certificate and local network address.
+     * This is a read-only status probe, not a second STOP or a receiver adoption.
+     */
+    boolean confirmRetiredAppAbsent(ScheduledExecutorService deadlines, long deadlineNanos)
+            throws IOException, JSONException {
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) return false;
+        try (CastConnection probe = new CastConnection(socket.getInetAddress(), socket.getPort(),
+                (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)),
+                peerCertificate, deadlines, deadlineNanos)) {
+            if (!CastHandoff.sameHost(getLocalAddress(), probe.getLocalAddress())) return false;
+            HandoffWire wire = probe.terminalWire(deadlineNanos);
+            if (!wire.live()) return false;
+            wire.send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
+            int request = wire.nextRequestId();
+            wire.send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject().put("type", "GET_STATUS")
+                    .put("requestId", request));
+            return awaitTerminalReceipt(wire, request, sessionId);
+        }
     }
 
     enum ReadEnd { NEXT, HANDOFF, TERMINAL }
@@ -856,6 +963,13 @@ final class CastConnection implements Closeable {
     static HandoffProof verifyExisting(HandoffWire wire, CastHandoff.Identity expected,
                                        boolean originalTransferAnnounced)
             throws IOException, JSONException {
+        return verifyExisting(wire, expected, originalTransferAnnounced, false);
+    }
+
+    @Nullable
+    private static HandoffProof verifyExisting(HandoffWire wire, CastHandoff.Identity expected,
+                                               boolean originalTransferAnnounced, boolean exclusiveMedia)
+            throws IOException, JSONException {
         if (!expected.valid()) return reject(wire, CastHandoff.Rejection.IDENTITY_MISSING);
         if (!wire.live()) return reject(wire, CastHandoff.Rejection.DEADLINE);
         wire.send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
@@ -933,7 +1047,7 @@ final class CastConnection implements Closeable {
             }
             JSONArray statuses = payload.optJSONArray("status");
             wire.comparedMedia(CastTransferHint.compareMedia(statuses, expected));
-            if (!expected.appSessionId().equals(verifiedAppSession)
+            if ((exclusiveMedia || !expected.appSessionId().equals(verifiedAppSession))
                     && statuses != null && statuses.length() > 1)
                 return reject(wire, CastHandoff.Rejection.AMBIGUOUS_MEDIA);
             JSONObject matched = null;
@@ -1054,6 +1168,8 @@ final class CastConnection implements Closeable {
                 .build()
                 .toByteArray();
         synchronized (output) {
+            if (closed || (retiring && terminalWriter != Thread.currentThread()))
+                throw new IOException("Cast connection retired");
             output.writeInt(bytes.length);
             output.write(bytes);
             output.flush();
