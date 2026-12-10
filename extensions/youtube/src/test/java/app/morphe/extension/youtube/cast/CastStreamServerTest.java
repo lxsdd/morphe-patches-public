@@ -499,4 +499,103 @@ public class CastStreamServerTest {
             java.nio.file.Files.deleteIfExists(root.toPath());
         }
     }
+
+    @Test public void captionPreparationSharesOneSuccessfulFetchAcrossRanges() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        byte[] body = "WEBVTT\n\nexample".getBytes(StandardCharsets.UTF_8);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        try (CastStreamServer upstream = new CastStreamServer(loopback, loopback);
+             CastStreamServer downstream = new CastStreamServer(loopback, loopback)) {
+            var original = upstream.beginMedia("video0/");
+            upstream.put(original, "video0/captions&fmt=vtt", new CastStreamServer.Source() {
+                public long length() { return body.length; }
+                public String contentType() { return "text/vtt"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    calls.incrementAndGet();
+                    out.write(body, (int) start, (int) count);
+                }
+            });
+            assertTrue(upstream.markAttempted(original));
+            upstream.finishPreparation(original);
+            var media = downstream.beginMedia("video0/");
+            var captions = CastStreamServer.captions(upstream.getUrl("video0/captions"), "synthetic");
+            try (Socket cancelled = new Socket()) {
+                var context = new CastStreamServer.RequestContext(cancelled);
+                context.cancel();
+                try {
+                    captions.prepare(context);
+                    fail("Cancelled request prepared captions");
+                } catch (java.io.IOException expected) { }
+            }
+            assertEquals(0, calls.get());
+            downstream.put(media, "video0/captions", captions);
+            assertTrue(downstream.markAttempted(media));
+            downstream.finishPreparation(media);
+            String url = downstream.getUrl("video0/captions");
+            assertArrayEquals(body, read(url, null, 200));
+            assertArrayEquals(Arrays.copyOfRange(body, 1, 4), read(url, "bytes=1-3", 206));
+            assertEquals(1, calls.get());
+        }
+    }
+
+    @Test public void terminalCloseDuringCaptionPreparationReleasesRequestWithoutPublishingCancelledData() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        byte[] body = "WEBVTT\n\n".getBytes(StandardCharsets.UTF_8);
+        try (CastStreamServer upstream = new CastStreamServer(loopback, loopback);
+             CastStreamServer downstream = new CastStreamServer(loopback, loopback);
+             Socket reader = new Socket()) {
+            var original = upstream.beginMedia("video0/");
+            upstream.put(original, "video0/captions&fmt=vtt", new CastStreamServer.Source() {
+                public long length() { return body.length; }
+                public String contentType() { return "text/vtt"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    if (calls.incrementAndGet() == 1) {
+                        out.write(body[0]);
+                        entered.countDown();
+                        try {
+                            if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                                throw new java.io.IOException("Test source timed out");
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            throw new java.io.IOException(ex);
+                        }
+                        out.write(body, 1, body.length - 1);
+                    } else {
+                        out.write(body);
+                    }
+                }
+            });
+            assertTrue(upstream.markAttempted(original));
+            upstream.finishPreparation(original);
+            var captions = CastStreamServer.captions(upstream.getUrl("video0/captions"), "synthetic");
+            var media = downstream.beginMedia("video0/");
+            downstream.put(media, "video0/captions", captions);
+            assertTrue(downstream.markAttempted(media));
+            downstream.finishPreparation(media);
+            URI uri = URI.create(downstream.getUrl("video0/captions"));
+            reader.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+            reader.setSoTimeout(2000);
+            reader.getOutputStream().write(("GET " + uri.getRawPath() + " HTTP/1.1\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            downstream.close();
+            assertTrue(downstream.awaitListenerStopped(2, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(-1, reader.getInputStream().read()); // No response headers after cancellation.
+            release.countDown(); // Disconnect may wait for an upstream read lock on this host.
+            assertTrue(downstream.awaitRequestsStopped(3, java.util.concurrent.TimeUnit.SECONDS));
+            // An isolated fresh request proves the cancelled preparation did not cache its result.
+            try (Socket fresh = new Socket()) {
+                captions.prepare(new CastStreamServer.RequestContext(fresh));
+                var out = new java.io.ByteArrayOutputStream();
+                captions.write(out, 0, captions.length());
+                assertArrayEquals(body, out.toByteArray());
+            }
+            assertEquals(2, calls.get());
+        } finally {
+            release.countDown();
+        }
+    }
 }

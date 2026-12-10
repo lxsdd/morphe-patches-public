@@ -55,6 +55,9 @@ final class CastStreamServer implements Closeable {
      * Bytes of a resource, written for a range.
      */
     interface Source {
+        /** Optional lazy preparation under the downstream request's cancellation scope. */
+        default void prepare(RequestContext context) throws IOException { }
+
         long length();
 
         String contentType();
@@ -463,6 +466,9 @@ final class CastStreamServer implements Closeable {
                 return;
             }
 
+            context.checkOpen();
+            source.prepare(context);
+            context.checkOpen();
             final long length = source.length();
             @Nullable long[] bounds = parseRange(range, length);
             String finalRange = range;
@@ -512,7 +518,7 @@ final class CastStreamServer implements Closeable {
                 if (expired || sequence != operation) return;
                 expired = true;
             }
-            try { socket.close(); } catch (IOException ignored) { }
+            context.cancel();
         }
 
         @FunctionalInterface
@@ -719,19 +725,28 @@ final class CastStreamServer implements Closeable {
      */
     static Source captions(String url, String userAgent) {
         return new Source() {
+            // Publish one immutable result only after preparation of an admitted request.
             @Nullable
-            private byte[] data;
+            private volatile byte[] data;
 
-            private synchronized byte[] data() {
-                if (data == null) {
-                    data = fetchCaptions(url, userAgent);
-                }
-                return data;
+            @Override
+            public synchronized void prepare(RequestContext context) throws IOException {
+                context.checkOpen();
+                if (data != null) return;
+                byte[] fetched = fetchCaptions(url, userAgent, context);
+                context.checkOpen();
+                data = fetched;
+            }
+
+            private byte[] prepared() {
+                byte[] snapshot = data;
+                if (snapshot == null) throw new IllegalStateException("Captions not prepared");
+                return snapshot;
             }
 
             @Override
             public long length() {
-                return data().length;
+                return prepared().length;
             }
 
             @Override
@@ -741,19 +756,22 @@ final class CastStreamServer implements Closeable {
 
             @Override
             public void write(OutputStream output, long start, long count) throws IOException {
-                output.write(data(), (int) start, (int) count);
+                output.write(prepared(), (int) start, (int) count);
             }
         };
     }
 
-    private static byte[] fetchCaptions(String url, String userAgent) {
+    private static byte[] fetchCaptions(String url, String userAgent, RequestContext context) throws IOException {
         HttpURLConnection connection = null;
         try {
+            context.checkOpen();
             connection = (HttpURLConnection) new URL(url.replaceAll("&fmt=[^&]*", "") + "&fmt=vtt").openConnection();
             connection.setConnectTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
             connection.setReadTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
             connection.setRequestProperty("User-Agent", userAgent);
+            context.attach(connection);
             final int code = connection.getResponseCode();
+            context.checkOpen();
             if (code != HttpURLConnection.HTTP_OK) {
                 Logger.printInfo(() -> "Captions request failed with HTTP " + code);
                 return EMPTY_VTT;
@@ -763,15 +781,20 @@ final class CastStreamServer implements Closeable {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int read;
                 while ((read = input.read(buffer)) > 0) {
+                    context.checkOpen();
                     data.write(buffer, 0, read);
                 }
+                context.checkOpen();
                 return data.size() > 0 ? data.toByteArray() : EMPTY_VTT;
             }
         } catch (IOException ex) {
+            // A cancelled request cannot publish an empty caption result for a later reader.
+            context.checkOpen();
             Logger.printInfo(() -> "Captions request failed", ex);
             return EMPTY_VTT;
         } finally {
             if (connection != null) {
+                context.detach(connection);
                 connection.disconnect();
             }
         }
