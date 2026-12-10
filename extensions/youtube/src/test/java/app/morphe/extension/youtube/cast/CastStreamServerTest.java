@@ -150,6 +150,78 @@ public class CastStreamServerTest {
         }
     }
 
+    @Test public void stalledFileWriterExpiresWithoutRevokingSuccessorOrItsListener() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        java.io.File root = java.nio.file.Files.createTempDirectory("cast-write-deadline").toFile();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var finished = new java.util.concurrent.CountDownLatch(1);
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback, 1000);
+             Socket stalled = new Socket()) {
+            var first = server.beginMedia("video0/");
+            var folder = server.cacheFor(first, root);
+            var file = new java.io.File(folder, "synthetic.mp4");
+            try (var sparse = new java.io.RandomAccessFile(file, "rw")) {
+                sparse.setLength(32L * 1024 * 1024);
+            }
+            CastStreamServer.Source delegate = CastStreamServer.file(file, "video/mp4");
+            server.put(first, "video0/media", new CastStreamServer.Source() {
+                public long length() { return delegate.length(); }
+                public String contentType() { return delegate.contentType(); }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    entered.countDown();
+                    try { delegate.write(out, start, count); }
+                    finally { finished.countDown(); }
+                }
+            });
+            assertTrue(server.markAttempted(first));
+            server.confirmMedia(first);
+            server.finishPreparation(first);
+            URI uri = URI.create(server.getUrl("video0/media"));
+            stalled.setReceiveBufferSize(1024);
+            stalled.connect(new InetSocketAddress(uri.getHost(), uri.getPort()), 2000);
+            stalled.getOutputStream().write(("GET " + uri.getRawPath() + " HTTP/1.1\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            var successor = server.beginMedia("video1/");
+            server.put(successor, "video1/media", CastStreamServer.bytes(new byte[]{7}, "video/mp4"));
+            assertTrue(server.markAttempted(successor));
+            server.confirmMedia(successor);
+            server.finishPreparation(successor);
+            assertArrayEquals(new byte[]{7}, read(server.getUrl("video1/media"), null, 200));
+            assertTrue("Stalled file write did not unwind", finished.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            awaitRemoved(folder);
+            assertTrue(server.isOpen());
+            assertArrayEquals(new byte[]{7}, read(server.getUrl("video1/media"), null, 200));
+        } finally {
+            java.nio.file.Files.deleteIfExists(root.toPath());
+        }
+    }
+
+    @Test public void multipleProgressingWritesMayOutliveOneWriteBudget() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        try (CastStreamServer server = new CastStreamServer(loopback, loopback, 500)) {
+            var generation = server.beginMedia("video0/");
+            server.put(generation, "video0/media", new CastStreamServer.Source() {
+                public long length() { return 4; }
+                public String contentType() { return "video/mp4"; }
+                public void write(java.io.OutputStream out, long start, long count) throws java.io.IOException {
+                    for (int i = 0; i < 4; i++) {
+                        out.write(i);
+                        if (i < 3) try { Thread.sleep(250); }
+                        catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            throw new java.io.IOException(ex);
+                        }
+                    }
+                }
+            });
+            assertTrue(server.markAttempted(generation));
+            server.finishPreparation(generation);
+            assertArrayEquals(new byte[]{0,1,2,3}, read(server.getUrl("video0/media"), null, 200));
+            assertTrue(server.isOpen());
+        }
+    }
+
     @Test public void stableUrlServesFreshConnectionsAndRangesUntilExplicitClose() throws Exception {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         byte[] source = {1,2,3,4,5};

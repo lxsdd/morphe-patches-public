@@ -35,6 +35,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.RejectedExecutionException;
 
 import app.morphe.extension.shared.Logger;
 
@@ -112,6 +115,8 @@ final class CastStreamServer implements Closeable {
 
     private record SourceLease(MediaGeneration generation, Source source) { }
     private final ServerSocket serverSocket;
+    private final ScheduledThreadPoolExecutor writeDeadlines;
+    private final long writeTimeoutMillis;
     private final Object listenerLifecycle = new Object();
     private final Set<Socket> activeRequests = ConcurrentHashMap.newKeySet();
     private final CountDownLatch listenerStopped = new CountDownLatch(1);
@@ -126,9 +131,23 @@ final class CastStreamServer implements Closeable {
      * @param client       Address of the Cast device.
      */
     CastStreamServer(InetAddress localAddress, InetAddress client) throws IOException {
+        this(localAddress, client, CLIENT_TIMEOUT_MILLISECONDS);
+    }
+
+    /** Package-local shorter deadlines for isolated loopback regression. */
+    CastStreamServer(InetAddress localAddress, InetAddress client, long writeTimeoutMillis) throws IOException {
+        if (writeTimeoutMillis <= 0) throw new IllegalArgumentException("Invalid write timeout");
         this.localAddress = localAddress;
         this.client = client;
+        this.writeTimeoutMillis = writeTimeoutMillis;
         serverSocket = new ServerSocket(0, BACKLOG, localAddress);
+        writeDeadlines = new ScheduledThreadPoolExecutor(1, action -> {
+            Thread thread = new Thread(action, "Morphe cast write deadline");
+            thread.setDaemon(true);
+            return thread;
+        });
+        writeDeadlines.setRemoveOnCancelPolicy(true);
+        writeDeadlines.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         Thread thread = new Thread(this::acceptConnections, "Morphe cast server");
         thread.setDaemon(true);
         thread.start();
@@ -283,7 +302,7 @@ final class CastStreamServer implements Closeable {
                     continue;
                 }
                 try {
-                    // A receiver that stops reading does not keep its request thread.
+                    // SO_TIMEOUT limits reads, not writes; writes have their own deadline.
                     socket.setSoTimeout(CLIENT_TIMEOUT_MILLISECONDS);
                     Thread thread = new Thread(() -> serve(socket), "Morphe cast request");
                     thread.setDaemon(true);
@@ -355,7 +374,7 @@ final class CastStreamServer implements Closeable {
 
             if (!complete || !isOpen()) return;
             String[] request = requestLine.split(" ");
-            OutputStream output = socket.getOutputStream();
+            OutputStream output = new RequestOutput(socket);
             if (request.length < 2) {
                 return;
             }
@@ -399,6 +418,81 @@ final class CastStreamServer implements Closeable {
         } finally {
             if (lease != null) releaseSource(lease);
             activeRequests.remove(socket);
+        }
+    }
+
+    /**
+     * Bound a single blocked write/flush, not the length of a movie or the lifetime of a range.
+     * Each completed bounded chunk renews the budget. A timeout revokes only this request.
+     * Never hold a monitor across the socket write or close; a late timer cannot revoke
+     * an already completed operation, or allow a subsequent write on an expired request.
+     */
+    private final class RequestOutput extends OutputStream {
+        private final Socket socket;
+        private final OutputStream delegate;
+        private final Object deadlineLock = new Object();
+        private long sequence;
+        private boolean expired;
+
+        RequestOutput(Socket socket) throws IOException {
+            this.socket = socket;
+            delegate = socket.getOutputStream();
+        }
+
+        private void expire(long operation) {
+            synchronized (deadlineLock) {
+                if (expired || sequence != operation) return;
+                expired = true;
+            }
+            try { socket.close(); } catch (IOException ignored) { }
+        }
+
+        @FunctionalInterface
+        private interface WriteOperation {
+            void run() throws IOException;
+        }
+
+        private void perform(WriteOperation action) throws IOException {
+            final long operation;
+            final ScheduledFuture<?> deadline;
+            synchronized (deadlineLock) {
+                if (expired || closed || socket.isClosed()) throw new IOException("Cast request closed");
+                operation = ++sequence;
+                try {
+                    deadline = writeDeadlines.schedule(() -> expire(operation),
+                            writeTimeoutMillis, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException ex) {
+                    throw new IOException("Cast request deadline unavailable", ex);
+                }
+            }
+            try {
+                action.run();
+            } finally {
+                synchronized (deadlineLock) {
+                    sequence++;
+                    deadline.cancel(false);
+                }
+            }
+        }
+
+        @Override public void write(int value) throws IOException {
+            perform(() -> delegate.write(value));
+        }
+
+        @Override public void write(byte[] buffer, int offset, int count) throws IOException {
+            if (offset < 0 || count < 0 || offset > buffer.length - count)
+                throw new IndexOutOfBoundsException();
+            while (count > 0) {
+                final int start = offset;
+                final int length = Math.min(BUFFER_SIZE, count);
+                perform(() -> delegate.write(buffer, start, length));
+                offset += length;
+                count -= length;
+            }
+        }
+
+        @Override public void flush() throws IOException {
+            perform(delegate::flush);
         }
     }
 
@@ -474,6 +568,7 @@ final class CastStreamServer implements Closeable {
             for (Socket request : requests) {
                 try { request.close(); } catch (IOException ignored) { }
             }
+            writeDeadlines.shutdownNow();
             closeCaches(cleanup);
         }
     }
