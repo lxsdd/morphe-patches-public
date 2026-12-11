@@ -1,0 +1,258 @@
+name: Handoff 06 protected patch bundle
+# One owner push from the immutable, already source-qualified candidate.
+# Only public source is built. No APK, signing material, private source, device data or Actions artifacts.
+on:
+  push:
+    branches: ['chat/official-casting-multiroom-20261202']
+    paths:
+      - '.github/workflows/casting-handoff06-private-bundle.yml'
+permissions:
+  contents: read
+concurrency:
+  group: casting-handoff06-private-bundle
+  cancel-in-progress: false
+jobs:
+  product-boundary-probe:
+    if: github.repository == 'lxsdd/morphe-patches-public' && github.event_name == 'push' && github.ref == 'refs/heads/chat/official-casting-multiroom-20261202' && github.actor == 'lxsdd' && github.run_attempt == 1 && github.event.before == '564375023baf89d228ace328b86f2d9210460616'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Synthetic draft-only transfer, anonymous denial, readback and cleanup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, urllib.request, urllib.error
+          repo="lxsdd/morphe-patches-public"
+          prefix="repos/"+repo
+          tag="morphe-handoff06-synthetic-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          def require(ok,message):
+              if not ok: raise RuntimeError(message)
+          def gh(*args, binary=False):
+              p=subprocess.run(["gh",*args],capture_output=True,check=False)
+              require(p.returncode==0,"GitHub request failed: "+args[0])
+              return p.stdout if binary else p.stdout.decode("utf-8")
+          def api(path):
+              return json.loads(gh("api",path))
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def denied(url,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"morphe-handoff06-synthetic-probe"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=20) as response:
+                      raise RuntimeError("anonymous access not denied")
+              except urllib.error.HTTPError as e:
+                  require(e.code in (401,403,404),"anonymous response not a definitive denial")
+                  return e.code
+          meta=api(prefix)
+          require(meta["owner"]["login"]=="lxsdd" and meta["full_name"]==repo and not meta["private"],"unexpected source repository")
+          # Enumerate repository collaborators, not just the current token's permission.
+          try:
+              pages=json.loads(gh("api","--paginate","--slurp",prefix+"/collaborators?affiliation=all&per_page=100"))
+              require(isinstance(pages,list) and all(isinstance(p,list) for p in pages),"invalid ACL response")
+              writers=[u["login"] for page in pages for u in page if any(u.get("permissions",{}).get(k) is True for k in ("push","maintain","admin"))]
+              require(all(u=="lxsdd" for u in writers),"additional write principals")
+              owner=api(prefix+"/collaborators/lxsdd/permission")
+              require(owner["permission"]=="admin","owner authorization not confirmed")
+              acl=True
+          except (RuntimeError,KeyError,ValueError):
+              acl=False
+          print("DRAFT_OWNER_ONLY_COLLABORATOR_CHECK="+("PASS" if acl else "NOT_VERIFIED"),flush=True)
+          # Only harmless synthetic bytes are eligible even if ACL is unknown.
+          require(not any(x["tag_name"]==tag for page in json.loads(gh("api","--paginate","--slurp",prefix+"/releases?per_page=100")) for x in page),"probe tag already exists")
+          release_id=None
+          asset_id=None
+          with tempfile.TemporaryDirectory(prefix="vault-synthetic-") as tmp:
+              file=pathlib.Path(tmp)/"synthetic.txt"
+              data=b"PUBLIC-SAFE SYNTHETIC TRANSFER TEST v1\n"
+              file.write_bytes(data)
+              digest=hashlib.sha256(data).hexdigest()
+              try:
+                  created=json.loads(gh("api","--method","POST",prefix+"/releases","-f","tag_name="+tag,"-f","target_commitish="+os.environ["GITHUB_SHA"],"-f","name=Synthetic private draft boundary probe","-F","draft=true","-F","prerelease=false"))
+                  release_id=created["id"]
+                  current=api(prefix+"/releases/"+str(release_id))
+                  require(current["draft"] is True and current["tag_name"]==tag and not current["assets"],"draft admission failed")
+                  url=current["upload_url"].split("{",1)[0]+"?name=synthetic.txt"
+                  require(url=="https://uploads.github.com/"+prefix+"/releases/"+str(release_id)+"/assets?name=synthetic.txt","unexpected upload endpoint")
+                  asset=json.loads(gh("api","--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(file)))
+                  asset_id=asset["id"]
+                  current=api(prefix+"/releases/"+str(release_id))
+                  require(current["draft"] is True and len(current["assets"])==1 and current["assets"][0]["id"]==asset_id,"draft state or asset inventory mismatch")
+                  require(asset["size"]==len(data) and asset.get("digest")=="sha256:"+digest,"asset digest mismatch")
+                  got=gh("api",prefix+"/releases/assets/"+str(asset_id),"-H","Accept: application/octet-stream",binary=True)
+                  require(got==data and hashlib.sha256(got).hexdigest()==digest,"authenticated download byte mismatch")
+                  print("DRAFT_SYNTHETIC_AUTHENTICATED_READBACK=PASS SHA256="+digest,flush=True)
+                  api_url="https://api.github.com/"+prefix+"/releases/assets/"+str(asset_id)
+                  denied(api_url,"application/octet-stream")
+                  browser=asset["browser_download_url"]
+                  require(browser.startswith("https://github.com/"+repo+"/releases/download/"),"unexpected browser asset URL")
+                  denied(browser,"application/octet-stream")
+                  denied("https://api.github.com/"+prefix+"/releases/"+str(release_id),"application/vnd.github+json")
+                  print("DRAFT_ANONYMOUS_DENIAL=PASS api_asset_browser_release",flush=True)
+              finally:
+                  if release_id is not None:
+                      gh("api","--method","DELETE",prefix+"/releases/"+str(release_id))
+                      all_releases=json.loads(gh("api","--paginate","--slurp",prefix+"/releases?per_page=100"))
+                      require(not any(x["id"]==release_id or x["tag_name"]==tag for page in all_releases for x in page),"probe release cleanup failed")
+                      refs=api(prefix+"/git/matching-refs/tags/"+tag)
+                      require(not refs,"unexpected tag exists")
+                      print("DRAFT_SYNTHETIC_CLEANUP=PASS",flush=True)
+          require(acl,"owner-only ACL not established; real binaries remain forbidden")
+          print("SYNTHETIC_DRAFT_TRANSFER_BOUNDARY=PASS; PRODUCT_BYTES=NOT_RUN",flush=True)
+          PY
+  bundle-build-and-delivery:
+    needs: product-boundary-probe
+    if: github.repository == 'lxsdd/morphe-patches-public' && github.event_name == 'push' && github.ref == 'refs/heads/chat/official-casting-multiroom-20261202' && github.actor == 'lxsdd' && github.run_attempt == 1 && github.event.before == '564375023baf89d228ace328b86f2d9210460616'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Combined job minimum: package dependency reads and same-repository unpublished draft writes.
+    # No PR trigger, personal token, new secret, or retained checkout credential.
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '564375023baf89d228ace328b86f2d9210460616'
+          path: candidate
+          persist-credentials: false
+      - name: Assert immutable candidate source and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "564375023baf89d228ace328b86f2d9210460616"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = "56777f13463daf920b6fc3cba2bfd4087387aa7c"
+          test -z "$(git -C candidate status --porcelain --untracked-files=all)"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build exact public MPP on free runner
+        working-directory: candidate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew :patches:buildAndroid --no-daemon --no-build-cache
+      - name: Qualify and transfer only the exact MPP and receipt to an owner-only draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, urllib.request, urllib.error, zipfile
+          repo="lxsdd/morphe-patches-public"
+          prefix="repos/"+repo
+          source="564375023baf89d228ace328b86f2d9210460616"
+          tree="56777f13463daf920b6fc3cba2bfd4087387aa7c"
+          run_id=int(os.environ["GITHUB_RUN_ID"])
+          tag="internal-morphe-casting-handoff06-"+str(run_id)
+          def require(ok,message):
+              if not ok: raise RuntimeError(message)
+          def gh(*args,binary=False):
+              p=subprocess.run(["gh",*args],capture_output=True,check=False)
+              require(p.returncode==0,"GitHub request failed: "+args[0])
+              return p.stdout if binary else p.stdout.decode("utf-8")
+          def api(path):
+              return json.loads(gh("api",path))
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def git(*args):
+              return subprocess.check_output(["git","-C","candidate",*args],text=True).strip()
+          def releases():
+              return [r for page in json.loads(gh("api","--paginate","--slurp",prefix+"/releases?per_page=100")) for r in page]
+          def owner_acl():
+              meta=api(prefix)
+              require(meta["owner"]["login"]=="lxsdd" and meta["full_name"]==repo and not meta["private"],"unexpected source repository")
+              pages=json.loads(gh("api","--paginate","--slurp",prefix+"/collaborators?affiliation=all&per_page=100"))
+              require(isinstance(pages,list) and all(isinstance(p,list) for p in pages),"invalid ACL response")
+              writers=[u["login"] for page in pages for u in page if any(u.get("permissions",{}).get(k) is True for k in ("push","maintain","admin"))]
+              require(all(u=="lxsdd" for u in writers),"additional write principals")
+              require(api(prefix+"/collaborators/lxsdd/permission")["permission"]=="admin","owner authorization not confirmed")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def denied(url,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"morphe-draft-boundary"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=20):
+                      raise RuntimeError("anonymous access not denied")
+              except urllib.error.HTTPError as e:
+                  require(e.code in (401,403,404),"anonymous response not definitive denial")
+          def no_tag():
+              require(not api(prefix+"/git/matching-refs/tags/"+tag),"unexpected release tag exists")
+          def current_draft(rid,expected):
+              r=api(prefix+"/releases/"+str(rid))
+              require(r["draft"] is True and r["tag_name"]==tag and r["target_commitish"]==source,"draft admission/state mismatch")
+              require({a["name"]:a["id"] for a in r["assets"]}==expected,"draft asset inventory mismatch")
+              denied("https://api.github.com/"+prefix+"/releases/"+str(rid),"application/vnd.github+json")
+              no_tag()
+              return r
+          def upload(rid,path,data,expected):
+              r=current_draft(rid,expected)
+              url=r["upload_url"].split("{",1)[0]+"?name="+path.name
+              require(url=="https://uploads.github.com/"+prefix+"/releases/"+str(rid)+"/assets?name="+path.name,"unexpected upload endpoint")
+              a=json.loads(gh("api","--method","POST",url,"-H","Content-Type: application/octet-stream","--input",str(path)))
+              aid=a["id"]
+              require(a["name"]==path.name and a["size"]==len(data) and a.get("digest")=="sha256:"+sha(data),"asset digest mismatch")
+              expected[path.name]=aid
+              current_draft(rid,expected)
+              got=gh("api",prefix+"/releases/assets/"+str(aid),"-H","Accept: application/octet-stream",binary=True)
+              require(got==data and sha(got)==sha(data),"authenticated download byte mismatch")
+              denied("https://api.github.com/"+prefix+"/releases/assets/"+str(aid),"application/octet-stream")
+              browser=a["browser_download_url"]
+              require(browser.startswith("https://github.com/"+repo+"/releases/download/"),"unexpected browser asset URL")
+              denied(browser,"application/octet-stream")
+              return aid
+          require(os.environ["GITHUB_RUN_ATTEMPT"]=="1","only initial attempt authorized")
+          require(git("rev-parse","HEAD")==source and git("rev-parse","HEAD^{tree}")==tree,"source/tree drift")
+          require(not git("status","--porcelain","--untracked-files=all"),"source changed during build")
+          mpp=pathlib.Path("candidate/patches/build/libs/patches-2.5.0-dev.9.mpp")
+          bundles=sorted(p for p in mpp.parent.glob("patches-*.mpp") if "sources" not in p.name and "javadoc" not in p.name)
+          require(bundles==[mpp] and mpp.is_file() and not mpp.is_symlink(),"exact MPP output absent or ambiguous")
+          data=mpp.read_bytes()
+          require(0<len(data)<=256*1024*1024,"unexpected MPP size")
+          with zipfile.ZipFile(mpp) as z:
+              names=z.namelist()
+              require(bool(names) and len(names)==len(set(names)) and z.testzip() is None,"MPP CRC or entry inventory failure")
+          ci=api(prefix+"/actions/runs/48812754082")
+          require(ci["head_sha"]==source and ci["event"]=="push" and ci["conclusion"]=="success" and ci["run_attempt"]==1,"source CI changed")
+          jobs=api(prefix+"/actions/runs/48812754082/jobs")
+          require(jobs["total_count"]==1 and jobs["jobs"][0]["id"]==150080231489 and jobs["jobs"][0]["conclusion"]=="success" and len(jobs["jobs"][0]["steps"])==9 and all(s["conclusion"]=="success" for s in jobs["jobs"][0]["steps"]),"source CI steps not qualified")
+          require(api(prefix+"/actions/runs/48812754082/artifacts")["total_count"]==0,"unexpected source artifacts")
+          owner_acl()
+          no_tag()
+          require(not any(r["tag_name"]==tag for r in releases()),"candidate draft already exists")
+          rid=None
+          complete=False
+          expected={}
+          with tempfile.TemporaryDirectory(prefix="morphe-handoff06-") as tmp:
+              try:
+                  package=pathlib.Path(tmp)/"morphe-casting-handoff06-564375023baf.mpp"
+                  package.write_bytes(data)
+                  require(package.read_bytes()==data,"package copy drift")
+                  created=json.loads(gh("api","--method","POST",prefix+"/releases","-f","tag_name="+tag,"-f","target_commitish="+source,"-f","name=Morphe Casting Handoff 06 - protected patch bundle only","-f","body=Unpublished owner-only MPP; no APK, signing, installation, or release approval.","-F","draft=true","-F","prerelease=false"))
+                  rid=created["id"]
+                  current_draft(rid,expected)
+                  asset=upload(rid,package,data,expected)
+                  receipt={"status":"PROTECTED_MPP_DELIVERY_PASS","repository":repo,"source_sha":source,"source_tree":tree,"public_source_ci":48812754082,"delivery_run_id":run_id,"delivery_attempt":1,"delivery_workflow_sha":os.environ["GITHUB_WORKFLOW_SHA"],"release_id":rid,"asset_id":asset,"package":package.name,"patch_bundle_sha256":sha(data),"size":len(data),"zip_crc":"PASS","authenticated_readback":"PASS","anonymous_denial":"PASS","owner_acl":"PASS","apk":"NOT_BUILT","signing":"NOT_RUN","installation":"NONE"}
+                  manifest=pathlib.Path(tmp)/"morphe-casting-handoff06-bundle-receipt.json"
+                  payload=(json.dumps(receipt,sort_keys=True,indent=2)+"\n").encode()
+                  manifest.write_bytes(payload)
+                  upload(rid,manifest,payload,expected)
+                  owner_acl()
+                  current_draft(rid,expected)
+                  require(api(prefix+"/actions/runs/"+str(run_id)+"/artifacts")["total_count"]==0,"unexpected public actions artifact")
+                  complete=True
+                  print("HANDOFF06_PROTECTED_MPP_DELIVERY=PASS; SHA256="+sha(data)+"; BYTES="+str(len(data))+"; DRAFT_ONLY; APK=NOT_BUILT",flush=True)
+              finally:
+                  if not complete and rid is not None:
+                      current=api(prefix+"/releases/"+str(rid))
+                      require(current["draft"] is True and current["tag_name"]==tag,"refusing to delete non-owned/non-draft state")
+                      gh("api","--method","DELETE",prefix+"/releases/"+str(rid))
+                      require(not any(r["id"]==rid or r["tag_name"]==tag for r in releases()),"candidate draft cleanup failed")
+                      no_tag()
+                      print("FAILED_CANDIDATE_DRAFT_CLEANUP=PASS",flush=True)
+          PY
