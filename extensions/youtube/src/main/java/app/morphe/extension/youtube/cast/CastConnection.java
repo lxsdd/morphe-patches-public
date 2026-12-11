@@ -126,6 +126,8 @@ final class CastConnection implements Closeable {
      * Time for the receiver to start playing after a load, including its first buffering.
      */
     private static final int LOAD_TIMEOUT_MILLISECONDS = 45_000;
+    private static final int LOAD_FIRST_PROBE_MILLISECONDS = 1_000;
+    private static final int LOAD_PROBE_INTERVAL_MILLISECONDS = 5_000;
     private static final int MAX_MESSAGE_BYTES = 64 * 1024;
 
     private final SSLSocket socket;
@@ -336,6 +338,13 @@ final class CastConnection implements Closeable {
         private final String content;
         private final String transport;
         private int confirmedSession;
+        private int probeRequest;
+        private int probes;
+        private int statusFrames;
+        private int matchedFrames;
+        private int missingContentRows;
+        private int mismatchedContentRows;
+        private int previousSessionRows;
 
         LoadReceipt(int request, int previousSession, String content, String transport) {
             this.request = request;
@@ -344,13 +353,30 @@ final class CastConnection implements Closeable {
             this.transport = transport;
         }
 
+        /** Only the newest explicit read-only query may supply an additional correlated receipt. */
+        void queried(int query) {
+            if (query <= 0 || query == request || query == probeRequest)
+                throw new IllegalArgumentException("Invalid load status query");
+            probeRequest = query;
+            probes++;
+        }
+
+        String diagnostic() {
+            return "probes=" + probes + " status_frames=" + statusFrames
+                    + " matched_frames=" + matchedFrames + " missing_content_rows=" + missingContentRows
+                    + " mismatched_content_rows=" + mismatchedContentRows
+                    + " previous_session_rows=" + previousSessionRows;
+        }
+
         @Nullable
         JSONObject observe(CastMessage frame, JSONObject payload) throws JSONException {
             if (!NAMESPACE_MEDIA.equals(frame.getNamespace()) || !frame.getSourceId().equals(transport)
                     || !forThisSender(frame) || !"MEDIA_STATUS".equals(payload.optString("type"))) return null;
+            statusFrames++;
             int reply = payload.optInt("requestId", 0);
-            if (reply != 0 && reply != request) return null;
-            if (reply == request && !SENDER_ID.equals(frame.getDestinationId())) return null;
+            boolean probe = probeRequest != 0 && reply == probeRequest;
+            if (reply != 0 && reply != request && !probe) return null;
+            if ((reply == request || probe) && !SENDER_ID.equals(frame.getDestinationId())) return null;
             JSONArray statuses = payload.optJSONArray("status");
             if (statuses == null) return null;
             JSONObject matched = null;
@@ -359,13 +385,23 @@ final class CastConnection implements Closeable {
                 JSONObject status = statuses.optJSONObject(i);
                 if (status == null) continue;
                 int id = status.optInt("mediaSessionId", -1);
-                if (id <= 0 || id == previousSession || (confirmedSession != 0 && id != confirmedSession)) continue;
+                if (id <= 0) continue;
+                if (id == previousSession) {
+                    previousSessionRows++;
+                    continue;
+                }
+                if (confirmedSession != 0 && id != confirmedSession) continue;
                 JSONObject media = status.optJSONObject("media");
                 boolean hasContent = media != null && media.has("contentId");
                 if (hasContent && !content.equals(media.optString("contentId"))) {
+                    mismatchedContentRows++;
                     if (id == confirmedSession) return null;
                     continue;
                 }
+                if (!hasContent) missingContentRows++;
+                // A fresh query is additional evidence only when it reports the exact content.
+                // Partial broadcasts remain admissible after the original content proof.
+                if (probe && !hasContent) continue;
                 boolean correlatedError = reply == request && "IDLE".equals(status.optString("playerState"))
                         && "ERROR".equals(status.optString("idleReason"));
                 if (!hasContent && confirmedSession == 0 && !correlatedError) continue;
@@ -385,6 +421,7 @@ final class CastConnection implements Closeable {
             if (selectedMedia != null && content.equals(selectedMedia.optString("contentId"))) {
                 confirmedSession = candidateSession;
             }
+            matchedFrames++;
             return matched;
         }
     }
@@ -392,7 +429,8 @@ final class CastConnection implements Closeable {
     /**
      * Loads the media and waits until it plays. Blocks the calling thread.
      *
-     * @return If the receiver plays the media, or false if it cannot play it.
+     * @return True for confirmed playback, false for a rejected or superseded load.
+     * An unconfirmed timeout is not a rejection and must not trigger another format LOAD.
      */
     boolean loadAndWait(String url, String contentType, Media media, Listener listener,
                         BooleanSupplier stillRequested) throws IOException, JSONException {
@@ -422,7 +460,9 @@ final class CastConnection implements Closeable {
                 .put("currentTime", media.startSeconds()));
 
         activeLoadRequestId = loadRequestId;
-        final long deadline = monotonicMillis() + LOAD_TIMEOUT_MILLISECONDS;
+        final long started = monotonicMillis();
+        final long deadline = started + LOAD_TIMEOUT_MILLISECONDS;
+        long nextProbe = started + LOAD_FIRST_PROBE_MILLISECONDS;
         while (monotonicMillis() < deadline) {
             if (!loadAllowed(closed, stopReading, stillRequested)) {
                 // Another video is loaded instead.
@@ -430,6 +470,17 @@ final class CastConnection implements Closeable {
                 return false;
             }
             pingIfDue();
+            long now = monotonicMillis();
+            if (now >= nextProbe && now < deadline) {
+                // A receiver may start playback yet provide only partial unsolicited status.
+                // Ask the already connected app for current media; never repeat LOAD here.
+                if (!loadAllowed(closed, stopReading, stillRequested)) return false;
+                int query = requestId.getAndIncrement();
+                receipt.queried(query);
+                send(expectedTransport, NAMESPACE_MEDIA, new JSONObject().put("type", "GET_STATUS")
+                        .put("requestId", query));
+                nextProbe = now + LOAD_PROBE_INTERVAL_MILLISECONDS;
+            }
             @Nullable CastMessage message = read();
             if (message == null) {
                 continue;
@@ -441,12 +492,14 @@ final class CastConnection implements Closeable {
                     if (status == null) continue;
                     if (!loadAllowed(closed, stopReading, stillRequested)) return false;
                     mediaSessionId = status.getInt("mediaSessionId");
-                    listener.onMediaStatus(status);
                     String state = status.optString("playerState");
                     if (state.equals("PLAYING") || state.equals("PAUSED")) {
                         activeContentId = url;
+                        listener.onMediaStatus(status);
+                        Logger.printInfo(() -> "Cast load CONFIRMED " + receipt.diagnostic());
                         return true;
                     }
+                    listener.onMediaStatus(status);
                     if (state.equals("IDLE") && "ERROR".equals(status.optString("idleReason"))) {
                         return false;
                     }
@@ -470,8 +523,12 @@ final class CastConnection implements Closeable {
                 }
             }
         }
-        Logger.printInfo(() -> "Receiver did not start playing in time");
-        return false;
+        if (!loadAllowed(closed, stopReading, stillRequested)) return false;
+        activeLoadRequestId = -1;
+        Logger.printInfo(() -> "Receiver did not start playing in time; Cast load UNCONFIRMED "
+                + receipt.diagnostic());
+        // Playback may already exist. A timeout is not proof of a failed format.
+        throw new IOException("Cast load status unconfirmed");
     }
 
     /**

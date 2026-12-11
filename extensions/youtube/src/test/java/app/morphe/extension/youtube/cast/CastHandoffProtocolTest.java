@@ -394,6 +394,45 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void readOnlyLoadQueryRecoversMissingBroadcastProofWithoutRelaxingIdentity() throws Exception {
+        var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
+        JSONObject partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PLAYING");
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        JSONObject playing = status(8, "new-content", "PLAYING");
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22, new JSONArray().put(playing)));
+        receipt.queried(22);
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22, new JSONArray().put(partial)));
+        assertNull(loadStatus(receipt, "transport", "*", 22, new JSONArray().put(playing)));
+        assertNull(loadStatus(receipt, "old-transport", "sender-0", 22, new JSONArray().put(playing)));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22,
+                new JSONArray().put(status(7, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22,
+                new JSONArray().put(status(8, "foreign-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22,
+                new JSONArray().put(playing).put(status(9, "new-content", "PLAYING"))));
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22,
+                new JSONArray().put(playing).put(status(8, "foreign-content", "PLAYING"))));
+        receipt.queried(23);
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22, new JSONArray().put(playing)));
+        assertSame(playing, loadStatus(receipt, "transport", "sender-0", 23, new JSONArray().put(playing)));
+        assertSame(partial, loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+        assertFalse(receipt.diagnostic().contains("new-content"));
+        assertTrue(receipt.diagnostic().contains("probes=2"));
+    }
+
+    @Test
+    public void loadQueryCannotConvertAnUnrelatedFailureIntoContentProof() throws Exception {
+        var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
+        receipt.queried(22);
+        JSONObject error = new JSONObject().put("mediaSessionId", 8).put("playerState", "IDLE")
+                .put("idleReason", "ERROR");
+        assertNull(loadStatus(receipt, "transport", "sender-0", 22, new JSONArray().put(error)));
+        assertSame(error, loadStatus(receipt, "transport", "sender-0", 21, new JSONArray().put(error)));
+        JSONObject partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PLAYING");
+        assertNull(loadStatus(receipt, "transport", "*", 0, new JSONArray().put(partial)));
+    }
+
+    @Test
     public void ambiguousLoadStatusCannotEstablishSessionAndCorrelatedErrorDoesNotProveContent() throws Exception {
         var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
         JSONObject first = status(8, "new-content", "BUFFERING");
