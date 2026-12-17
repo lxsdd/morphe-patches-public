@@ -128,6 +128,8 @@ final class CastConnection implements Closeable {
     private static final int LOAD_TIMEOUT_MILLISECONDS = 45_000;
     private static final int LOAD_FIRST_PROBE_MILLISECONDS = 1_000;
     private static final int LOAD_PROBE_INTERVAL_MILLISECONDS = 5_000;
+    // Explicit lounge refreshes can arrive in bursts. No background polling is introduced.
+    private static final int ACTIVE_STATUS_QUERY_INTERVAL_MILLISECONDS = 2_000;
     private static final int MAX_MESSAGE_BYTES = 64 * 1024;
 
     private final SSLSocket socket;
@@ -164,6 +166,7 @@ final class CastConnection implements Closeable {
     private volatile boolean stopReading;
     private long lastPingTime = monotonicMillis() - HEARTBEAT_INTERVAL_MILLISECONDS;
     private long lastMessageTime = monotonicMillis();
+    private long nextActiveStatusQuery = Long.MIN_VALUE;
     /**
      * Request id of the last load. Failures of other requests do not end the cast.
      */
@@ -477,8 +480,7 @@ final class CastConnection implements Closeable {
                 if (!loadAllowed(closed, stopReading, stillRequested)) return false;
                 int query = requestId.getAndIncrement();
                 receipt.queried(query);
-                send(expectedTransport, NAMESPACE_MEDIA, new JSONObject().put("type", "GET_STATUS")
-                        .put("requestId", query));
+                send(expectedTransport, NAMESPACE_MEDIA, mediaStatusQuery(query));
                 nextProbe = now + LOAD_PROBE_INTERVAL_MILLISECONDS;
             }
             @Nullable CastMessage message = read();
@@ -593,6 +595,25 @@ final class CastConnection implements Closeable {
 
     void seek(double seconds) throws IOException, JSONException {
         sendMediaCommand("SEEK", seconds);
+    }
+
+    /** Adapted from the upstream shared CastConnection.requestStatus (Morphe #6159).
+     * Unlike a playback command, the query deliberately does not name a media session ID.
+     * Only the owning reader worker may request a refresh of an already verified item.
+     */
+    void requestStatus() throws IOException, JSONException {
+        long now = monotonicMillis();
+        if (!statusQueryDue(hasControllableMedia() && !stopReading, now, nextActiveStatusQuery)) return;
+        nextActiveStatusQuery = now + ACTIVE_STATUS_QUERY_INTERVAL_MILLISECONDS;
+        sendControl(transportId, NAMESPACE_MEDIA, mediaStatusQuery(requestId.getAndIncrement()));
+    }
+
+    static boolean statusQueryDue(boolean controllable, long now, long next) {
+        return controllable && now >= next;
+    }
+
+    static JSONObject mediaStatusQuery(int request) throws JSONException {
+        return new JSONObject().put("type", "GET_STATUS").put("requestId", request);
     }
 
     /**

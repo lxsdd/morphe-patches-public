@@ -394,6 +394,29 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void explicitActiveStatusQueryIsReadOnlyAndRateLimited() throws Exception {
+        JSONObject query = CastConnection.mediaStatusQuery(27);
+        assertEquals("GET_STATUS", query.getString("type"));
+        assertEquals(27, query.getInt("requestId"));
+        assertEquals(2, query.length());
+        assertFalse(query.has("mediaSessionId"));
+        assertFalse(CastConnection.statusQueryDue(false, 10_000, Long.MIN_VALUE));
+        assertTrue(CastConnection.statusQueryDue(true, 10_000, Long.MIN_VALUE));
+        assertFalse(CastConnection.statusQueryDue(true, 11_999, 12_000));
+        assertTrue(CastConnection.statusQueryDue(true, 12_000, 12_000));
+        assertFalse(CastConnection.statusQueryDue(false, 12_001, 12_000));
+
+        // A refresh may return another item or an incomplete observation. It is not
+        // new playback authority; the original active-media fence still applies.
+        JSONObject foreign = media(27, new JSONArray().put(status(8, "foreign-content", "PLAYING")));
+        assertNull(CastConnection.activeMediaUpdate(foreign, 7, "synthetic-content"));
+        JSONObject own = media(27, new JSONArray().put(status(7, "synthetic-content", "PAUSED")));
+        assertEquals(CastConnection.ActiveMediaDisposition.OBSERVE,
+                CastConnection.activeMediaUpdate(own, 7, "synthetic-content").disposition());
+        assertNull(CastConnection.activeMediaUpdate(own, 7, null));
+    }
+
+    @Test
     public void readOnlyLoadQueryRecoversMissingBroadcastProofWithoutRelaxingIdentity() throws Exception {
         var receipt = new CastConnection.LoadReceipt(21, 7, "new-content", "transport");
         JSONObject partial = new JSONObject().put("mediaSessionId", 8).put("playerState", "PLAYING");

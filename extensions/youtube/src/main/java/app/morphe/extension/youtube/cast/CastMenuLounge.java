@@ -699,7 +699,14 @@ public final class CastMenuLounge {
                     CastAdFreeService.setCaptions(binding.request().token(), binding.captions);
                     sendToApp(binding, "ON_SUBTITLES_TRACK_CHANGED", params == null ? new JSONObject() : new JSONObject(params));
                 }
-                case "GET_NOW_PLAYING" -> sendCurrentPlayback(binding);
+                case "GET_NOW_PLAYING" -> {
+                    // Respond using the last observation immediately, then ask the verified
+                    // receiver for fresh status through the same bounded generation mailbox.
+                    // A UI refresh must never create a new playback or directly write a socket.
+                    sendCurrentPlayback(binding);
+                    CastAdFreeService.command(binding.request().token(), CastControlQueue.Kind.STATUS,
+                            CastConnection::requestStatus);
+                }
                 default -> Logger.printDebug(() -> "Unhandled local Cast command");
             }
         } catch (Exception ex) {

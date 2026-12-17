@@ -88,6 +88,25 @@ public class CastControlQueueTest {
         assertFalse(q.matches("new-notification"));
     }
 
+    @Test public void statusRefreshesCoalesceWithoutCrossingPlaybackGenerations() {
+        CastControlQueue<String> q = new CastControlQueue<>();
+        q.begin("a");
+        for (int i = 0; i < 1000; i++) q.offer("a", CastControlQueue.Kind.STATUS, "refresh");
+        q.offer("a", CastControlQueue.Kind.SEEK, "seek");
+        q.offer("a", CastControlQueue.Kind.STATUS, "refresh-after-seek");
+        assertEquals("seek", q.poll("a"));
+        assertEquals("refresh-after-seek", q.poll("a"));
+        assertNull(q.poll("a"));
+        q.offer("a", CastControlQueue.Kind.STATUS, "obsolete");
+        q.begin("b");
+        assertFalse(q.offer("a", CastControlQueue.Kind.STATUS, "stale"));
+        assertNull(q.poll("b"));
+        assertTrue(q.offer("b", CastControlQueue.Kind.STATUS, "current"));
+        assertEquals("current", q.poll("b"));
+        q.clear();
+        assertNull(q.poll("b"));
+    }
+
     @Test public void mailboxIsBoundedAndCloseCancelsPendingValues() {
         CastControlQueue<Integer> q = new CastControlQueue<>();
         assertFalse(q.offer("a", CastControlQueue.Kind.SEEK, 1));

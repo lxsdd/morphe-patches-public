@@ -13,7 +13,7 @@ import java.util.Objects;
  * Poll removes a value before the network write, so an uncertain write is never blindly replayed.
  */
 final class CastControlQueue<T> {
-    enum Kind { PLAYBACK, SEEK, VOLUME, CAPTIONS }
+    enum Kind { PLAYBACK, SEEK, VOLUME, CAPTIONS, STATUS }
 
     private final LinkedHashMap<Kind, T> pending = new LinkedHashMap<>();
     private String generation;
