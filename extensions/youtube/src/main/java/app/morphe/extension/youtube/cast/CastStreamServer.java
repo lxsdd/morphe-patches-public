@@ -814,6 +814,8 @@ final class CastStreamServer implements Closeable {
      */
     static void copyUpstream(String url, String userAgent, long start, long count, OutputStream output,
                              @Nullable Patcher patcher) throws IOException {
+        if (start < 0 || count < 0 || count > Long.MAX_VALUE - start)
+            throw new IOException("Invalid upstream range");
         byte[] buffer = new byte[BUFFER_SIZE];
         long position = start;
         final long end = start + count;
@@ -821,12 +823,14 @@ final class CastStreamServer implements Closeable {
         while (position < end) {
             if (context != null) context.checkOpen();
             final long chunkStart = position;
-            final long chunkEnd = Math.min(end, position + UPSTREAM_CHUNK_BYTES);
-            HttpURLConnection connection = openUpstream(url, userAgent, position, chunkEnd - 1, context);
+            final long chunkEnd = position + Math.min(end - position, UPSTREAM_CHUNK_BYTES);
+            UpstreamResponse response = openUpstream(url, userAgent, position, chunkEnd - 1, context);
+            HttpURLConnection connection = response.connection();
+            final long responseEnd = response.endInclusive() + 1;
             try (InputStream input = connection.getInputStream()) {
                 int read;
-                while (position < chunkEnd
-                        && (read = input.read(buffer, 0, (int) Math.min(buffer.length, chunkEnd - position))) > 0) {
+                while (position < responseEnd
+                        && (read = input.read(buffer, 0, (int) Math.min(buffer.length, responseEnd - position))) > 0) {
                     if (context != null) context.checkOpen();
                     if (patcher != null) {
                         patcher.patch(buffer, read, position);
@@ -838,13 +842,18 @@ final class CastStreamServer implements Closeable {
                 if (context != null) context.detach(connection);
                 connection.disconnect();
             }
+            if (position != responseEnd) throw new IOException("Truncated upstream byte range");
             if (position == chunkStart) throw new IOException("Upstream stream made no progress");
         }
     }
 
     static byte[] readUpstream(String url, String userAgent, long start, long end) throws IOException {
-        HttpURLConnection connection = openUpstream(url, userAgent, start, end, null);
+        if (start < 0 || end < start || end == Long.MAX_VALUE || end - start >= Integer.MAX_VALUE)
+            throw new IOException("Invalid upstream read range");
+        UpstreamResponse response = openUpstream(url, userAgent, start, end, null);
+        HttpURLConnection connection = response.connection();
         try (InputStream input = connection.getInputStream()) {
+            if (response.endInclusive() != end) throw new IOException("Short upstream read range");
             byte[] data = new byte[(int) (end - start + 1)];
             int offset = 0;
             int read;
@@ -860,7 +869,43 @@ final class CastStreamServer implements Closeable {
         }
     }
 
-    private static HttpURLConnection openUpstream(String url, String userAgent, long start, long end,
+    private record UpstreamResponse(HttpURLConnection connection, long endInclusive) { }
+
+    private static final java.util.regex.Pattern CONTENT_RANGE = java.util.regex.Pattern.compile(
+            "bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** Validate byte provenance before any media bytes can be forwarded or patched.
+     * A valid shorter 206 is usable by the streaming loop, which resumes exactly after it.
+     * A 200 is only usable from byte zero; it may contain a larger complete representation.
+     */
+    static long upstreamResponseEnd(int code, @Nullable String contentRange, long contentLength,
+                                    @Nullable String encoding, long start, long end) throws IOException {
+        if (start < 0 || end < start || end == Long.MAX_VALUE)
+            throw new IOException("Invalid requested byte range");
+        if (encoding != null && !encoding.trim().equalsIgnoreCase("identity"))
+            throw new IOException("Encoded upstream byte range");
+        if (code == HttpURLConnection.HTTP_OK && start == 0 && contentRange == null) {
+            if (contentLength >= 0 && contentLength <= end) throw new IOException("Short upstream representation");
+            return end;
+        }
+        if (code != HttpURLConnection.HTTP_PARTIAL || contentRange == null)
+            throw new IOException("Missing upstream partial response");
+        var match = CONTENT_RANGE.matcher(contentRange.trim());
+        if (!match.matches()) throw new IOException("Invalid upstream content range");
+        try {
+            long first = Long.parseLong(match.group(1));
+            long last = Long.parseLong(match.group(2));
+            if (first != start || last < first || last > end
+                    || (!match.group(3).equals("*") && Long.parseLong(match.group(3)) <= last)
+                    || (contentLength >= 0 && contentLength != last - first + 1))
+                throw new IOException("Mismatched upstream content range");
+            return last;
+        } catch (NumberFormatException ex) {
+            throw new IOException("Invalid upstream range number", ex);
+        }
+    }
+
+    private static UpstreamResponse openUpstream(String url, String userAgent, long start, long end,
                                                   @Nullable RequestContext context) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         boolean opened = false;
@@ -869,14 +914,14 @@ final class CastStreamServer implements Closeable {
             connection.setReadTimeout(UPSTREAM_TIMEOUT_MILLISECONDS);
             connection.setRequestProperty("User-Agent", userAgent);
             connection.setRequestProperty("Range", "bytes=" + start + "-" + end);
+            connection.setRequestProperty("Accept-Encoding", "identity");
             if (context != null) context.attach(connection);
             final int code = connection.getResponseCode();
             if (context != null) context.checkOpen();
-            // A whole stream instead of the range only has the right bytes for a range at the start.
-            if (code != HttpURLConnection.HTTP_PARTIAL && (code != HttpURLConnection.HTTP_OK || start != 0))
-                throw new IOException("Stream request failed with HTTP " + code);
+            long responseEnd = upstreamResponseEnd(code, connection.getHeaderField("Content-Range"),
+                    connection.getContentLengthLong(), connection.getHeaderField("Content-Encoding"), start, end);
             opened = true;
-            return connection;
+            return new UpstreamResponse(connection, responseEnd);
         } finally {
             if (!opened) {
                 if (context != null) context.detach(connection);

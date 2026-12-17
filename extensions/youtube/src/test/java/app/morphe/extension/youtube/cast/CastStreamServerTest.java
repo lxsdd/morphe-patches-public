@@ -126,6 +126,68 @@ public class CastStreamServerTest {
         }
     }
 
+    @Test public void upstreamRangeMustMatchRequestedBytesBeforeForwarding() throws Exception {
+        assertEquals(5, CastStreamServer.upstreamResponseEnd(206, "bytes 2-5/10", 4, null, 2, 5));
+        assertEquals(3, CastStreamServer.upstreamResponseEnd(206, "bytes 2-3/10", 2, "identity", 2, 5));
+        assertEquals(5, CastStreamServer.upstreamResponseEnd(206, "bytes 2-5/*", -1, null, 2, 5));
+        assertEquals(3, CastStreamServer.upstreamResponseEnd(200, null, 10, null, 0, 3));
+        for (String invalid : new String[]{null, "bytes 0-3/10", "bytes 2-6/10",
+                "bytes 2-5/5", "bytes 5-2/10", "bytes */10",
+                "bytes 2-5/999999999999999999999999", "items 2-5/10"}) {
+            try {
+                CastStreamServer.upstreamResponseEnd(206, invalid, -1, null, 2, 5);
+                fail("Invalid upstream range accepted");
+            } catch (java.io.IOException expected) { }
+        }
+        for (Object[] invalid : new Object[][]{
+                {206, "bytes 2-5/10", 5L, null, 2L, 5L},
+                {206, "bytes 2-5/10", 4L, "gzip", 2L, 5L},
+                {200, null, 10L, null, 2L, 5L},
+                {200, null, 3L, null, 0L, 3L},
+                {200, "bytes 0-3/10", 4L, null, 0L, 3L},
+                {416, null, 0L, null, 2L, 5L}}) {
+            try {
+                CastStreamServer.upstreamResponseEnd((int) invalid[0], (String) invalid[1],
+                        (long) invalid[2], (String) invalid[3], (long) invalid[4], (long) invalid[5]);
+                fail("Invalid upstream response accepted");
+            } catch (java.io.IOException expected) { }
+        }
+    }
+
+    @Test public void wrongRangeBytesNeverReachDownstreamOrPatcher() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
+        try (java.net.ServerSocket upstream = new java.net.ServerSocket(0, 1, loopback)) {
+            upstream.setSoTimeout(2000);
+            var done = new java.util.concurrent.FutureTask<Void>(() -> {
+                try (Socket client = upstream.accept()) {
+                    client.setSoTimeout(2000);
+                    var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                            client.getInputStream(), StandardCharsets.US_ASCII));
+                    String line;
+                    while ((line = reader.readLine()) != null && !line.isEmpty()) { }
+                    client.getOutputStream().write(("HTTP/1.1 206 Partial Content\r\n"
+                            + "Content-Range: bytes 0-1/4\r\nContent-Length: 2\r\n"
+                            + "Connection: close\r\n\r\nAB").getBytes(StandardCharsets.US_ASCII));
+                    client.getOutputStream().flush();
+                }
+                return null;
+            });
+            Thread fixture = new Thread(done, "wrong upstream range fixture");
+            fixture.setDaemon(true);
+            fixture.start();
+            var out = new java.io.ByteArrayOutputStream();
+            var patched = new java.util.concurrent.atomic.AtomicInteger();
+            try {
+                CastStreamServer.copyUpstream("http://127.0.0.1:" + upstream.getLocalPort() + "/test",
+                        "synthetic", 2, 2, out, (bytes, length, position) -> patched.incrementAndGet());
+                fail("Wrong bytes forwarded");
+            } catch (java.io.IOException expected) { }
+            done.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(0, out.size());
+            assertEquals(0, patched.get());
+        }
+    }
+
     @Test public void zeroProgressUpstreamFailsWithoutRetryingForever() throws Exception {
         InetAddress loopback = InetAddress.getByAddress(new byte[]{127,0,0,1});
         try (CastStreamServer server = new CastStreamServer(loopback, loopback)) {
