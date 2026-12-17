@@ -18,6 +18,8 @@ import app.morphe.patcher.util.addPatchInterface
 import app.morphe.patcher.util.matchAllMethodIndicesForEach
 import app.morphe.patches.shared.misc.fix.proto.fixProtoLibraryPatch
 import app.morphe.patches.shared.misc.settings.preference.ListPreference
+import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
+import app.morphe.patches.shared.misc.settings.preference.TextPreference
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference.Sorting
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
@@ -104,6 +106,18 @@ val castingPatch = patch(
                         add(SwitchPreference("morphe_cast_ad_free_cast_menu", summary = true))
                         add(ListPreference("morphe_cast_ad_free_quality", tag = EXPLAINED_LIST_PREFERENCE))
                         add(ListPreference("morphe_cast_ad_free_codecs", tag = EXPLAINED_LIST_PREFERENCE))
+                        add(NonInteractivePreference(
+                            key = "morphe_cast_local_observation",
+                            tag = "app.morphe.extension.youtube.cast.CastLocalObservationPreference",
+                            selectable = true
+                        ))
+                        add(TextPreference("morphe_cast_home_assistant_path"))
+                        add(NonInteractivePreference(
+                            key = "morphe_cast_home_assistant_open",
+                            tag = "app.morphe.extension.youtube.cast.CastDashboardPreference",
+                            selectable = true,
+                            dependency = "morphe_cast_ad_free_cast_menu"
+                        ))
                     }
                 }
             )

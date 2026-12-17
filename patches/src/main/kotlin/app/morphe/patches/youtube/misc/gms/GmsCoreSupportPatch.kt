@@ -14,6 +14,7 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.util.getFreeRegisterProvider
 import app.morphe.patcher.util.p0Register
+import app.morphe.patcher.util.smali.ExternalLabel
 import app.morphe.patches.shared.PrimeMethodFingerprint
 import app.morphe.patches.shared.misc.gms.EXTENSION_CLASS
 import app.morphe.patches.shared.misc.gms.gmsCoreSupportPatch
@@ -32,6 +33,7 @@ import app.morphe.patches.youtube.misc.settings.settingsPatch
 import app.morphe.patches.youtube.misc.spoof.spoofVideoStreamsPatch
 import app.morphe.patches.youtube.shared.Constants.COMPATIBILITY_YOUTUBE
 import app.morphe.patches.youtube.shared.YouTubeActivityOnCreateFingerprint
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21t
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 
 @Suppress("unused")
@@ -47,6 +49,27 @@ val gmsCoreSupportPatch = gmsCoreSupportPatch(
     // 21.34 - 21.38 have no GNP API key code.
     patchGnpApiKeyHeaders = { !is_21_34_or_greater || is_21_39_or_greater },
     executeBlock = {
+        // Adapt official Morphe PR #5844 to YouTube only. The shared support patch
+        // has already applied package replacements before this execution block.
+        // Reuse the scanner's existing skip-provider branch; never filter by name,
+        // device address, or the discovered receiver identity.
+        CastProviderScanFingerprint.let {
+            it.method.apply {
+                val index = it.instructionMatches.last().index
+                val skipProvider = getInstruction<BuilderInstruction21t>(index)
+                addInstructions(
+                    index + 1,
+                    """
+                        iget-object t0, v${skipProvider.registerA}, Landroid/content/pm/ServiceInfo;->packageName:Ljava/lang/String;
+                        invoke-static { t0 }, Lapp/morphe/extension/youtube/cast/CastProviderIdentity;->isOriginalPlayServices(Ljava/lang/String;)Z
+                        move-result t0
+                        if-nez t0, :next_provider
+                    """,
+                    ExternalLabel("next_provider", skipProvider.target.location.instruction!!)
+                )
+            }
+        }
+
         if (is_21_30_or_greater) {
             val initializer = InitializeCastSdkClientFingerprint.match()
             initializer.method.apply {

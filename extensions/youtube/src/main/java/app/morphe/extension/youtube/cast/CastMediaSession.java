@@ -14,11 +14,7 @@ import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 
-import androidx.annotation.Nullable;
-
-import org.json.JSONObject;
 
 /**
  * Media session of a cast, so the system media controls, the lock screen and the volume keys
@@ -36,13 +32,15 @@ final class CastMediaSession {
         void stop();
 
         void setVolume(double level);
+
+        void adjustVolume(int direction);
     }
 
     private static final String TAG = "MorpheCastAdFree";
     /**
      * Volume steps, like the 5% steps of Cast devices.
      */
-    private static final int VOLUME_STEPS = 20;
+    static final int VOLUME_STEPS = 20;
     private static final long ACTIONS = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
             | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_STOP;
 
@@ -54,7 +52,7 @@ final class CastMediaSession {
     /**
      * The callbacks are called on the main thread.
      */
-    CastMediaSession(Context context, String title, Controls controls) {
+    CastMediaSession(Context context, String title, CastPlaybackSnapshot initial, Controls controls) {
         this.title = title;
         session = new MediaSession(context, TAG);
         session.setCallback(new MediaSession.Callback() {
@@ -86,19 +84,19 @@ final class CastMediaSession {
 
             @Override
             public void onAdjustVolume(int direction) {
-                setVolume(getCurrentVolume() + direction);
+                controls.adjustVolume(direction);
             }
 
             private void setVolume(int steps) {
                 final int clamped = Math.max(0, Math.min(VOLUME_STEPS, steps));
-                setCurrentVolume(clamped);
                 controls.setVolume((double) clamped / VOLUME_STEPS);
             }
         };
         session.setPlaybackToRemote(volume);
         setMetadata();
         session.setPlaybackState(new PlaybackState.Builder()
-                .setState(PlaybackState.STATE_CONNECTING, 0, 0)
+                .setState(PlaybackState.STATE_CONNECTING, CastPlaybackSnapshot.millis(initial.seconds()), 0,
+                        initial.positionAtMillis())
                 .setActions(PlaybackState.ACTION_STOP)
                 .build());
         session.setActive(true);
@@ -108,29 +106,35 @@ final class CastMediaSession {
         return session.getSessionToken();
     }
 
-    /**
-     * @param status Media status of the receiver.
-     */
-    void update(JSONObject status) {
-        @Nullable JSONObject media = status.optJSONObject("media");
-        if (media != null && media.has("duration")) {
-            final long duration = (long) (media.optDouble("duration") * 1000);
-            if (duration != durationMilliseconds) {
-                durationMilliseconds = duration;
-                setMetadata();
-            }
+    /** A local verification phase is not a receiver-reported pause or buffering event. */
+    void reconnecting(CastPlaybackSnapshot lastConfirmed) {
+        session.setPlaybackState(new PlaybackState.Builder()
+                .setState(PlaybackState.STATE_CONNECTING, CastPlaybackSnapshot.millis(lastConfirmed.seconds()), 0,
+                        lastConfirmed.positionAtMillis())
+                .setActions(PlaybackState.ACTION_STOP)
+                .build());
+    }
+
+    /** Project the already normalized observation, rather than parsing the wire again. */
+    void update(CastPlaybackSnapshot snapshot) {
+        final long duration = CastPlaybackSnapshot.millis(snapshot.durationSeconds());
+        if (duration != durationMilliseconds) {
+            durationMilliseconds = duration;
+            setMetadata();
         }
-        final int state = switch (status.optString("playerState")) {
-            case "PLAYING" -> PlaybackState.STATE_PLAYING;
-            case "PAUSED" -> PlaybackState.STATE_PAUSED;
-            case "BUFFERING", "LOADING" -> PlaybackState.STATE_BUFFERING;
-            default -> PlaybackState.STATE_STOPPED;
+        final int state = switch (snapshot.state()) {
+            case PLAYING -> PlaybackState.STATE_PLAYING;
+            case PAUSED -> PlaybackState.STATE_PAUSED;
+            case BUFFERING -> PlaybackState.STATE_BUFFERING;
+            case ENDED, STOPPED -> PlaybackState.STATE_STOPPED;
         };
         session.setPlaybackState(new PlaybackState.Builder()
-                .setState(state, (long) (status.optDouble("currentTime") * 1000),
-                        state == PlaybackState.STATE_PLAYING ? (float) status.optDouble("playbackRate", 1) : 0,
-                        SystemClock.elapsedRealtime())
-                .setActions(ACTIONS)
+                .setState(state, CastPlaybackSnapshot.millis(snapshot.seconds()),
+                        state == PlaybackState.STATE_PLAYING ? snapshot.rate() : 0,
+                        snapshot.positionAtMillis())
+                // The receiver ended this media. Do not expose play/seek actions that
+                // would address a retired identity; local Stop remains available.
+                .setActions(snapshot.state().terminal() ? PlaybackState.ACTION_STOP : ACTIONS)
                 .build());
     }
 
@@ -138,6 +142,7 @@ final class CastMediaSession {
      * @param level Volume of the Cast device, from 0 to 1.
      */
     void setVolume(double level) {
+        if (!CastVolumeState.validLevel(level)) return;
         volume.setCurrentVolume((int) Math.round(level * VOLUME_STEPS));
     }
 

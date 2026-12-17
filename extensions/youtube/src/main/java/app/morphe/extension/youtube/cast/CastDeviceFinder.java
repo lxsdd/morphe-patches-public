@@ -13,6 +13,7 @@ import android.content.pm.PackageManager;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -21,6 +22,8 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -33,7 +36,19 @@ import app.morphe.extension.shared.Utils;
  */
 final class CastDeviceFinder {
 
-    record CastDevice(String name, InetAddress host, int port) {
+    record CastDevice(String name, InetAddress host, int port, String advertisedId,
+                      CastDiscoveryIdentity.Source discoverySource) {
+        CastDevice(String name, InetAddress host, int port, String advertisedId) {
+            this(name, host, port, advertisedId, null);
+        }
+
+        CastDevice(String name, InetAddress host, int port) {
+            this(name, host, port, "", null);
+        }
+
+        String endpointKey() {
+            return CastDiscoveryIdentity.endpointKey(host, port);
+        }
         @Override
         public String toString() {
             return name;
@@ -45,6 +60,7 @@ final class CastDeviceFinder {
      * TXT record key of the name the user gave the device.
      */
     private static final String FRIENDLY_NAME_KEY = "fn";
+    private static final String DEVICE_ID_KEY = "id";
     /**
      * TXT record key of the capabilities of the device, a bit mask in decimal.
      */
@@ -107,12 +123,17 @@ final class CastDeviceFinder {
 
     private final NsdManager manager;
     private final Consumer<CastDevice> onFound;
+    @Nullable private final InetAddress handoffHost;
+    private final CastResolveBatch<String, NsdServiceInfo> handoffBatch = new CastResolveBatch<>(4, 64);
+    private final Map<CastResolveBatch.Ticket<String, NsdServiceInfo>, Runnable> handoffCancels = new HashMap<>();
+    private static final long HANDOFF_RESOLVE_MILLISECONDS = 1500;
     /**
      * Services waiting to be resolved. Older Android versions resolve one service at a time.
      */
     private final ArrayDeque<NsdServiceInfo> pending = new ArrayDeque<>();
     private boolean resolving;
     private boolean stopped;
+    private final CastMenuScan menuScan = new CastMenuScan();
     /**
      * If the discovery started, or is starting. The system removes the listener when the discovery fails to
      * start, and stopping it then throws.
@@ -128,27 +149,47 @@ final class CastDeviceFinder {
         @Override
         public void onServiceFound(NsdServiceInfo service) {
             Utils.runOnMainThread(() -> {
-                pending.add(service);
-                resolveNext();
+                if (!stopped) {
+                    if (handoffHost != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        String key = service.getServiceName() + "|" + service.getServiceType() + "|" + service.getNetwork();
+                        if (handoffBatch.offer(key, service)) pumpHandoff();
+                    } else {
+                        pending.add(service);
+                        resolveNext();
+                    }
+                }
             });
         }
 
         @Override
         public void onStartDiscoveryFailed(String serviceType, int errorCode) {
             Logger.printException(() -> "Cast device discovery failed: " + errorCode);
-            Utils.runOnMainThread(() -> discovering = false);
+            Utils.runOnMainThread(() -> {
+                discovering = false;
+                menuScan.incomplete();
+            });
         }
 
         @Override
         public void onDiscoveryStarted(String serviceType) {
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.started(SystemClock.elapsedRealtime());
+            });
         }
 
         @Override
         public void onDiscoveryStopped(String serviceType) {
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.incomplete();
+            });
         }
 
         @Override
         public void onServiceLost(NsdServiceInfo service) {
+            // A changing topology is not a complete scan of the current menu.
+            Utils.runOnMainThread(() -> {
+                if (!stopped) menuScan.incomplete();
+            });
         }
 
         @Override
@@ -160,14 +201,26 @@ final class CastDeviceFinder {
      * @param onFound Called on the main thread for each device found.
      */
     CastDeviceFinder(Context context, Consumer<CastDevice> onFound) {
+        this(context, onFound, null);
+    }
+
+    /** Handoff discovers all capabilities, but only on the already connected host. */
+    CastDeviceFinder(Context context, Consumer<CastDevice> onFound, @Nullable InetAddress handoffHost) {
         manager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         this.onFound = onFound;
+        this.handoffHost = handoffHost;
     }
 
     void start() {
         Utils.verifyOnMainThread();
         discovering = true;
         manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+    }
+
+    boolean canPruneMenuRoutes() {
+        Utils.verifyOnMainThread();
+        return handoffHost == null && !stopped && discovering
+                && menuScan.canPrune(SystemClock.elapsedRealtime(), resolving || !pending.isEmpty());
     }
 
     void stop() {
@@ -177,6 +230,9 @@ final class CastDeviceFinder {
         }
         stopped = true;
         pending.clear();
+        handoffBatch.stop();
+        for (Runnable cancel : new ArrayList<>(handoffCancels.values())) cancel.run();
+        handoffCancels.clear();
         if (discovering) {
             discovering = false;
             try {
@@ -188,6 +244,75 @@ final class CastDeviceFinder {
         }
         if (cancelResolve != null) {
             cancelResolve.run();
+        }
+    }
+
+    /**
+     * A dead or unrelated speaker must not block discovery of a new virtual receiver port.
+     * Only this bounded recovery scan uses concurrent resolutions. Normal menu discovery is unchanged.
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private void pumpHandoff() {
+        if (stopped) return;
+        CastResolveBatch.Ticket<String, NsdServiceInfo> ticket;
+        while ((ticket = handoffBatch.poll()) != null) resolveHandoff(ticket);
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private void resolveHandoff(CastResolveBatch.Ticket<String, NsdServiceInfo> ticket) {
+        var callback = new NsdManager.ServiceInfoCallback() {
+            private boolean done;
+
+            @Override
+            public void onServiceUpdated(NsdServiceInfo resolved) {
+                if (done || stopped || !handoffBatch.active(ticket)) return;
+                List<InetAddress> addresses = resolved.getHostAddresses();
+                if (addresses.isEmpty()) return;
+                InetAddress host = CastHandoff.findHost(handoffHost, addresses);
+                if (host != null) {
+                    // Keep observing this service until its bounded timeout. A later update
+                    // may advertise a different port on the same host.
+                    emitResolved(resolved, host);
+                } else {
+                    finish(true);
+                }
+            }
+
+            @Override
+            public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
+                finish(false);
+            }
+
+            @Override
+            public void onServiceLost() {
+                finish(true);
+            }
+
+            @Override
+            public void onServiceInfoCallbackUnregistered() {
+                finish(false);
+            }
+
+            void finish(boolean unregister) {
+                if (done) return;
+                done = true;
+                handoffCancels.remove(ticket);
+                if (unregister) {
+                    try {
+                        manager.unregisterServiceInfoCallback(this);
+                    } catch (IllegalArgumentException ex) {
+                        Logger.printDebug(() -> "Cast recovery discovery callback already inactive");
+                    }
+                }
+                if (handoffBatch.finish(ticket) && !stopped) pumpHandoff();
+            }
+        };
+        handoffCancels.put(ticket, () -> callback.finish(true));
+        try {
+            manager.registerServiceInfoCallback(ticket.value(), Utils::runOnMainThread, callback);
+            Utils.runOnMainThreadDelayed(() -> callback.finish(true), HANDOFF_RESOLVE_MILLISECONDS);
+        } catch (RuntimeException ex) {
+            callback.finish(false);
         }
     }
 
@@ -286,6 +411,7 @@ final class CastDeviceFinder {
     }
 
     private void resolveNextAfterFailure() {
+        menuScan.incomplete();
         resolving = false;
         resolveNext();
     }
@@ -312,10 +438,32 @@ final class CastDeviceFinder {
      */
     private void onResolved(NsdServiceInfo service, @Nullable InetAddress host) {
         resolving = false;
-        if (!stopped && host != null && hasVideoOutput(service)) {
-            onFound.accept(new CastDevice(getName(service), host, service.getPort()));
+        if (!stopped) {
+            if (host != null && service.getPort() > 0 && service.getPort() <= 65535) {
+                menuScan.resolved();
+                emitResolved(service, host);
+            } else {
+                menuScan.incomplete();
+            }
         }
         resolveNext();
+    }
+
+    private void emitResolved(NsdServiceInfo service, InetAddress host) {
+        if (!stopped && service.getPort() > 0 && service.getPort() <= 65535
+                && (handoffHost != null ? CastHandoff.sameHost(handoffHost, host) : hasVideoOutput(service))) {
+            byte[] id = service.getAttributes().get(DEVICE_ID_KEY);
+            String advertisedId = CastDiscoveryIdentity.normalize(id == null ? null
+                    : new String(id, StandardCharsets.UTF_8));
+            // Android's service network distinguishes identically named services on different links.
+            // Older platforms without that evidence keep the existing conservative route behavior.
+            CastDiscoveryIdentity.Source source = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && handoffHost == null) {
+                source = new CastDiscoveryIdentity.Source(service.getServiceName(),
+                        service.getServiceType(), service.getNetwork());
+            }
+            onFound.accept(new CastDevice(getName(service), host, service.getPort(), advertisedId, source));
+        }
     }
 
     /**
