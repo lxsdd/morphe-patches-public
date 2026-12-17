@@ -394,6 +394,94 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void loadCancellationAndCompletionNeverAuthorizeFormatFallback() throws Exception {
+        for (String reason : new String[]{"FINISHED", "CANCELLED", "INTERRUPTED"}) {
+            JSONObject row = status(8, "new-content", "IDLE").put("idleReason", reason);
+            assertEquals(CastConnection.LoadDisposition.TERMINAL, CastConnection.loadStatusDisposition(row));
+        }
+        assertEquals(CastConnection.LoadDisposition.FORMAT_REJECTED, CastConnection.loadStatusDisposition(
+                status(8, "new-content", "IDLE").put("idleReason", "ERROR")));
+        assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadStatusDisposition(
+                status(8, "new-content", "IDLE")));
+        assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadStatusDisposition(
+                status(8, "new-content", "BUFFERING")));
+        assertEquals(CastConnection.LoadDisposition.CONFIRMED, CastConnection.loadStatusDisposition(
+                status(8, "new-content", "PAUSED")));
+        for (String type : new String[]{"LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST"}) {
+            JSONObject failure = new JSONObject().put("type", type).put("requestId", 21);
+            var expected = type.equals("LOAD_FAILED") ? CastConnection.LoadDisposition.FORMAT_REJECTED
+                    : CastConnection.LoadDisposition.TERMINAL;
+            assertEquals(expected, CastConnection.loadFailureDisposition(
+                    frame("transport", "sender-0", MEDIA, failure), failure, "transport", 21));
+            assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadFailureDisposition(
+                    frame("transport", "sender-0", MEDIA, failure), failure, "transport", 22));
+            assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadFailureDisposition(
+                    frame("foreign", "sender-0", MEDIA, failure), failure, "transport", 21));
+            assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadFailureDisposition(
+                    frame("transport", "*", MEDIA, failure), failure, "transport", 21));
+            assertEquals(CastConnection.LoadDisposition.WAIT, CastConnection.loadFailureDisposition(
+                    frame("transport", "sender-0", RECEIVER, failure), failure, "transport", 21));
+        }
+    }
+
+    @Test
+    public void initialReceiverAdmissionRequiresUniqueIdentifiedDmr() throws Exception {
+        var identified = app("app", "transport");
+        assertSame(identified, CastConnection.initialReceiverApp(receiver(1, new JSONArray().put(identified))));
+        var malformed = app("app", "");
+        for (JSONArray rows : new JSONArray[]{
+                new JSONArray(), new JSONArray().put(malformed),
+                new JSONArray().put(app("", "transport")),
+                new JSONArray().put(app("app", "transport").put("transportId", 5)),
+                new JSONArray().put(identified).put(malformed),
+                new JSONArray().put(identified).put(app("second", "other")),
+                new JSONArray().put(identified).put(JSONObject.NULL)}) {
+            assertNull(CastConnection.initialReceiverApp(receiver(1, rows)));
+        }
+        var other = new JSONObject().put("appId", "other");
+        assertSame(identified, CastConnection.initialReceiverApp(receiver(1, new JSONArray().put(other).put(identified))));
+    }
+
+    @Test
+    public void volumeOnlyUpdatePreservesExistingProofButCannotCreateIt() throws Exception {
+        var partial = new JSONObject().put("type", "RECEIVER_STATUS").put("requestId", 0)
+                .put("status", new JSONObject().put("volume", new JSONObject().put("level", .6)));
+        assertNull(CastConnection.initialReceiverApp(partial));
+        assertEquals(CastConnection.ReceiverContinuity.PARTIAL,
+                CastConnection.receiverContinuity(partial, "app", "transport", false));
+        assertEquals(CastConnection.ReceiverContinuity.PARTIAL,
+                CastConnection.receiverContinuity(partial, "app", "transport", true));
+        assertEquals(CastConnection.ReceiverContinuity.CHANGED,
+                CastConnection.receiverContinuity(partial, null, "transport", false));
+        for (Object bad : new Object[]{JSONObject.NULL, "wrong", new JSONArray(),
+                new JSONArray().put(app("app", "")),
+                new JSONArray().put(app("app", "transport")).put(app("app", "")),
+                new JSONArray().put(app("app", "new-transport"))}) {
+            JSONObject update = new JSONObject().put("type", "RECEIVER_STATUS")
+                    .put("status", new JSONObject().put("applications", bad));
+            assertEquals(CastConnection.ReceiverContinuity.CHANGED,
+                    CastConnection.receiverContinuity(update, "app", "transport", false));
+        }
+        var full = receiver(0, new JSONArray().put(app("app", "transport")));
+        assertEquals(CastConnection.ReceiverContinuity.SAME,
+                CastConnection.receiverContinuity(full, "app", "transport", true));
+
+        Wire w = new Wire();
+        receiver(w, new JSONArray().put(app("app", "new-transport")));
+        w.responses.add(frame("receiver-0", "*", RECEIVER, partial));
+        media(w, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        assertNotNull(CastConnection.verifyExisting(w, ID));
+        assertEquals(4, w.sent.size());
+        assertTrue(w.sent.stream().allMatch(v -> v.type().equals("CONNECT") || v.type().equals("GET_STATUS")));
+
+        Wire incomplete = new Wire();
+        incomplete.responses.add(frame("receiver-0", "sender-0", RECEIVER, partial.put("requestId", 1)));
+        media(incomplete, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        assertNull(CastConnection.verifyExisting(incomplete, ID));
+        assertEquals(2, incomplete.sent.size());
+    }
+
+    @Test
     public void explicitActiveStatusQueryIsReadOnlyAndRateLimited() throws Exception {
         JSONObject query = CastConnection.mediaStatusQuery(27);
         assertEquals("GET_STATUS", query.getString("type"));

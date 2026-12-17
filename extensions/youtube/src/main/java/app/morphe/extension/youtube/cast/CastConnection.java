@@ -301,10 +301,11 @@ final class CastConnection implements Closeable {
      */
     void launch() throws IOException, JSONException {
         send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
+        final int launchRequest = requestId.getAndIncrement();
         send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
                 .put("type", "LAUNCH")
                 .put("appId", DEFAULT_MEDIA_RECEIVER_APP_ID)
-                .put("requestId", requestId.getAndIncrement()));
+                .put("requestId", launchRequest));
 
         final long deadline = monotonicMillis() + LAUNCH_TIMEOUT_MILLISECONDS;
         while (transportId == null) {
@@ -320,10 +321,16 @@ final class CastConnection implements Closeable {
                 continue;
             }
             JSONObject payload = new JSONObject(message.getPayloadUtf8());
-            if ("LAUNCH_ERROR".equals(payload.optString("type"))) {
-                throw new IOException("Launch failed: " + payload.optString("reason"));
+            if ("LAUNCH_ERROR".equals(payload.optString("type"))
+                    && SENDER_ID.equals(message.getDestinationId())
+                    && payload.optInt("requestId", -1) == launchRequest) {
+                throw new IOException("Receiver launch rejected");
             }
-            readApp(payload);
+            // Ignore directed replies belonging to unrelated receiver requests.
+            int reply = payload.optInt("requestId", 0);
+            if (reply == 0 || (reply == launchRequest && SENDER_ID.equals(message.getDestinationId()))) {
+                readApp(payload);
+            }
         }
         send(transportId, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
     }
@@ -332,6 +339,30 @@ final class CastConnection implements Closeable {
     static boolean loadAllowed(boolean closed, boolean stopReading, BooleanSupplier stillRequested) {
         return !closed && !stopReading && !Thread.currentThread().isInterrupted()
                 && stillRequested.getAsBoolean();
+    }
+
+    enum LoadDisposition { WAIT, CONFIRMED, FORMAT_REJECTED, TERMINAL }
+
+    static LoadDisposition loadStatusDisposition(JSONObject status) {
+        String state = status.optString("playerState");
+        if ("PLAYING".equals(state) || "PAUSED".equals(state)) return LoadDisposition.CONFIRMED;
+        String reason = status.optString("idleReason");
+        if (CastPlaybackSnapshot.State.terminalState(state, reason) == null) return LoadDisposition.WAIT;
+        // Only an explicit media error permits the existing alternate-format path.
+        // Cancellation, interruption and natural completion are not format rejection.
+        return "ERROR".equals(reason) ? LoadDisposition.FORMAT_REJECTED : LoadDisposition.TERMINAL;
+    }
+
+    static LoadDisposition loadFailureDisposition(CastMessage frame, JSONObject payload,
+                                                  String transport, int request) {
+        if (request <= 0 || !fromTransport(frame, NAMESPACE_MEDIA, transport)
+                || !SENDER_ID.equals(frame.getDestinationId())
+                || payload.optInt("requestId", -1) != request) return LoadDisposition.WAIT;
+        return switch (payload.optString("type")) {
+            case "LOAD_FAILED" -> LoadDisposition.FORMAT_REJECTED;
+            case "LOAD_CANCELLED", "INVALID_REQUEST" -> LoadDisposition.TERMINAL;
+            default -> LoadDisposition.WAIT;
+        };
     }
 
     /** One explicit LOAD: positive media session and exact content before accepting partial status. */
@@ -494,34 +525,53 @@ final class CastConnection implements Closeable {
                     if (status == null) continue;
                     if (!loadAllowed(closed, stopReading, stillRequested)) return false;
                     mediaSessionId = status.getInt("mediaSessionId");
-                    String state = status.optString("playerState");
-                    if (state.equals("PLAYING") || state.equals("PAUSED")) {
+                    LoadDisposition disposition = loadStatusDisposition(status);
+                    if (disposition == LoadDisposition.CONFIRMED) {
                         activeContentId = url;
                         listener.onMediaStatus(status);
                         Logger.printInfo(() -> "Cast load CONFIRMED " + receipt.diagnostic());
                         return true;
                     }
+                    if (disposition == LoadDisposition.TERMINAL) {
+                        activeLoadRequestId = -1;
+                        commandsSuspended = true;
+                        listener.onMediaStatus(status);
+                        throw new IOException("Cast load ended before confirmation");
+                    }
                     listener.onMediaStatus(status);
-                    if (state.equals("IDLE") && "ERROR".equals(status.optString("idleReason"))) {
+                    if (disposition == LoadDisposition.FORMAT_REJECTED) {
+                        activeLoadRequestId = -1;
                         return false;
                     }
                 }
                 case "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
-                    if (fromApp(message, NAMESPACE_MEDIA) && SENDER_ID.equals(message.getDestinationId())
-                            && payload.optInt("requestId", -1) == loadRequestId) {
-                        Logger.printInfo(() -> "Receiver did not load the media");
+                    LoadDisposition disposition = loadFailureDisposition(message, payload, expectedTransport, loadRequestId);
+                    if (disposition == LoadDisposition.WAIT) continue;
+                    if (!loadAllowed(closed, stopReading, stillRequested)) return false;
+                    activeLoadRequestId = -1;
+                    if (disposition == LoadDisposition.FORMAT_REJECTED) {
+                        Logger.printInfo(() -> "Receiver rejected the media format");
                         return false;
                     }
+                    commandsSuspended = true;
+                    throw new IOException("Cast load cancelled or invalid; no format retry");
                 }
                 case "RECEIVER_STATUS" -> {
                     if (!fromReceiver(message)) {
                         continue;
                     }
-                    JSONObject app = matchingApp(payload, expectedAppSession);
-                    if (app == null || !app.optString("transportId").equals(expectedTransport)) {
+                    if (receiverContinuity(payload, expectedAppSession, expectedTransport, false)
+                            == ReceiverContinuity.CHANGED) {
                         throw new IOException("Receiver app changed during load");
                     }
                     if (readVolume(payload)) listener.onVolumeStatus(this);
+                }
+                case "CLOSE" -> {
+                    if (isSessionClose(message, expectedTransport)) {
+                        activeLoadRequestId = -1;
+                        commandsSuspended = true;
+                        throw new IOException("Receiver channel closed during load");
+                    }
                 }
             }
         }
@@ -815,8 +865,8 @@ final class CastConnection implements Closeable {
                         if (!fromReceiver(message)) {
                             continue;
                         }
-                        JSONObject app = matchingApp(payload, sessionId);
-                        if (app == null || !app.optString("transportId").equals(transportId)) {
+                        if (receiverContinuity(payload, sessionId, transportId, false)
+                                == ReceiverContinuity.CHANGED) {
                             return handoffOrEnd();
                         }
                         if (readVolume(payload) && activeContentId != null) listener.onVolumeStatus(this);
@@ -917,16 +967,59 @@ final class CastConnection implements Closeable {
         JSONObject matched = null;
         if (apps != null) {
             for (int i = 0; i < apps.length(); i++) {
-                JSONObject app = apps.getJSONObject(i);
+                JSONObject app = apps.optJSONObject(i);
+                if (app == null) return null;
                 if (DEFAULT_MEDIA_RECEIVER_APP_ID.equals(app.optString("appId"))
-                        && expectedSession.equals(app.optString("sessionId"))
-                        && !app.optString("transportId").isEmpty()) {
-                    if (matched != null) {
-                        return null; // Ambiguous receiver status, never choose by ordering.
+                        && expectedSession.equals(app.opt("sessionId"))) {
+                    if (matched != null || !(app.opt("transportId") instanceof String transport)
+                            || transport.isEmpty()) {
+                        return null; // Even an incomplete duplicate is ambiguous.
                     }
                     matched = app;
                 }
             }
+        }
+        return matched;
+    }
+
+    enum ReceiverContinuity { PARTIAL, SAME, CHANGED }
+
+    /**
+     * An already identified receiver can send volume-only status. An omitted application
+     * list is not proof of departure or of a new identity. A present but invalid, empty,
+     * ambiguous or different list is not treated as a harmless partial update.
+     * Initial and replacement admission still require independent positive proof.
+     */
+    static ReceiverContinuity receiverContinuity(JSONObject payload, @Nullable String expectedSession,
+                                                 @Nullable String expectedTransport, boolean exclusive)
+            throws JSONException {
+        JSONObject status = payload.optJSONObject("status");
+        if (!"RECEIVER_STATUS".equals(payload.optString("type")) || status == null
+                || expectedSession == null || expectedSession.isEmpty()
+                || expectedTransport == null || expectedTransport.isEmpty()) {
+            return ReceiverContinuity.CHANGED;
+        }
+        if (!status.has("applications")) return ReceiverContinuity.PARTIAL;
+        JSONObject app = exclusive ? uniqueReceiverApp(payload) : matchingApp(payload, expectedSession);
+        return app != null && expectedSession.equals(app.opt("sessionId"))
+                && expectedTransport.equals(app.opt("transportId"))
+                ? ReceiverContinuity.SAME : ReceiverContinuity.CHANGED;
+    }
+
+    /** Initial launch accepts only one identified DMR; never choose the first of several. */
+    @Nullable
+    static JSONObject initialReceiverApp(JSONObject payload) {
+        JSONObject status = payload.optJSONObject("status");
+        JSONArray apps = status == null ? null : status.optJSONArray("applications");
+        if (!"RECEIVER_STATUS".equals(payload.optString("type")) || apps == null) return null;
+        JSONObject matched = null;
+        for (int i = 0; i < apps.length(); i++) {
+            JSONObject app = apps.optJSONObject(i);
+            if (app == null) return null;
+            if (!DEFAULT_MEDIA_RECEIVER_APP_ID.equals(app.optString("appId"))) continue;
+            if (matched != null || !(app.opt("sessionId") instanceof String session) || session.isEmpty()
+                    || !(app.opt("transportId") instanceof String transport) || transport.isEmpty()) return null;
+            matched = app;
         }
         return matched;
     }
@@ -1136,12 +1229,8 @@ final class CastConnection implements Closeable {
             if (fromReceiver(message)) {
                 JSONObject update = new JSONObject(message.getPayloadUtf8());
                 if ("RECEIVER_STATUS".equals(update.optString("type"))) {
-                    JSONObject app = matchingApp(update, verifiedAppSession);
-                    if (!expected.appSessionId().equals(verifiedAppSession)) {
-                        app = uniqueReceiverApp(update);
-                        if (app != null && !verifiedAppSession.equals(app.optString("sessionId"))) app = null;
-                    }
-                    if (app == null || !transport.equals(app.optString("transportId"))) {
+                    if (receiverContinuity(update, verifiedAppSession, transport,
+                            !expected.appSessionId().equals(verifiedAppSession)) == ReceiverContinuity.CHANGED) {
                         return reject(wire, CastHandoff.Rejection.RECEIVER_MOVED_AGAIN);
                     }
                 }
@@ -1208,19 +1297,13 @@ final class CastConnection implements Closeable {
         if (!"RECEIVER_STATUS".equals(receiverStatus.optString("type"))) {
             return true;
         }
-        JSONObject status = receiverStatus.getJSONObject("status");
+        if (receiverStatus.optJSONObject("status") == null) return false;
         readVolume(receiverStatus);
-        JSONArray apps = status.optJSONArray("applications");
-        if (apps != null) {
-            for (int i = 0; i < apps.length(); i++) {
-                JSONObject app = apps.getJSONObject(i);
-                if (DEFAULT_MEDIA_RECEIVER_APP_ID.equals(app.optString("appId"))
-                        && app.has("transportId")) {
-                    transportId = app.getString("transportId");
-                    sessionId = app.getString("sessionId");
-                    return true;
-                }
-            }
+        JSONObject app = initialReceiverApp(receiverStatus);
+        if (app != null) {
+            transportId = app.getString("transportId");
+            sessionId = app.getString("sessionId");
+            return true;
         }
         return transportId == null;
     }
