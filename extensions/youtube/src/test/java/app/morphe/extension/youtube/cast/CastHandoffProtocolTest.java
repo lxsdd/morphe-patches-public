@@ -482,6 +482,34 @@ public class CastHandoffProtocolTest {
     }
 
     @Test
+    public void unrelatedFramesCannotRenewReceiverSilenceWindow() throws Exception {
+        String heartbeat = "urn:x-cast:com.google.cast.tp.heartbeat";
+        JSONObject pong = new JSONObject().put("type", "PONG");
+        assertTrue(CastConnection.livenessFrame(frame("receiver-0", "sender-0", heartbeat, pong), null, "PONG"));
+        assertTrue(CastConnection.livenessFrame(frame("transport", "*", heartbeat, pong), "transport", "PONG"));
+        assertFalse(CastConnection.livenessFrame(frame("foreign", "sender-0", heartbeat, pong), "transport", "PONG"));
+        assertFalse(CastConnection.livenessFrame(frame("receiver-0", "other-sender", heartbeat, pong), "transport", "PONG"));
+        assertFalse(CastConnection.livenessFrame(frame("receiver-0", "sender-0", heartbeat, pong), "transport", "UNKNOWN"));
+        JSONObject own = media(0, new JSONArray().put(status(7, "synthetic-content", "PLAYING")));
+        assertTrue(CastConnection.livenessFrame(frame("transport", "*", MEDIA, own), "transport", null));
+        assertFalse(CastConnection.livenessFrame(frame("old-transport", "*", MEDIA, own), "transport", null));
+        assertFalse(CastConnection.livenessFrame(frame("transport", "*", MEDIA, own), null, null));
+        assertFalse(CastConnection.livenessFrame(frame("receiver-0", "*", MEDIA, own), "transport", null));
+        assertFalse(CastConnection.livenessFrame(frame("receiver-0", "*", "unknown", own), "transport", null));
+        JSONObject receiver = receiver(0, new JSONArray().put(app("app", "transport")));
+        assertTrue(CastConnection.livenessFrame(frame("receiver-0", "*", RECEIVER, receiver), "transport", null));
+        assertTrue(CastConnection.livenessFrame(frame("receiver-0", "*", CastTransferHint.NAMESPACE, receiver), "transport", null));
+        assertFalse(CastConnection.livenessFrame(frame("old-transport", "*", RECEIVER, receiver), "transport", null));
+
+        // Sending another heartbeat, even after a worker scheduling gap, does not
+        // constitute an incoming observation or move this absolute silence boundary.
+        assertFalse(CastConnection.silenceExpired(15_999, 1_000));
+        assertTrue(CastConnection.silenceExpired(16_000, 1_000));
+        assertTrue(CastConnection.silenceExpired(60_000, 1_000));
+        assertFalse(CastConnection.silenceExpired(60_001, 60_000));
+    }
+
+    @Test
     public void explicitActiveStatusQueryIsReadOnlyAndRateLimited() throws Exception {
         JSONObject query = CastConnection.mediaStatusQuery(27);
         assertEquals("GET_STATUS", query.getString("type"));

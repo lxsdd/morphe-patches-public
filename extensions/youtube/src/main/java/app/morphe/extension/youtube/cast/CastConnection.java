@@ -314,6 +314,7 @@ final class CastConnection implements Closeable {
      * Starts the Default Media Receiver and connects to it. Blocks until it runs.
      */
     void launch() throws IOException, JSONException {
+        beginReadWindow();
         send(RECEIVER_ID, NAMESPACE_CONNECTION, new JSONObject().put("type", "CONNECT"));
         final int launchRequest = requestId.getAndIncrement();
         send(RECEIVER_ID, NAMESPACE_RECEIVER, new JSONObject()
@@ -491,6 +492,9 @@ final class CastConnection implements Closeable {
         final String expectedAppSession = sessionId;
         final String expectedTransport = transportId;
         LoadReceipt receipt = new LoadReceipt(loadRequestId, previousSessionId, url, expectedTransport);
+        // Stream preparation is an intentional period without reads. Give this explicit
+        // request one new observation window, not a new one for every outgoing PING.
+        beginReadWindow();
         send(transportId, NAMESPACE_MEDIA, new JSONObject()
                 .put("type", "LOAD")
                 .put("requestId", loadRequestId)
@@ -1354,17 +1358,43 @@ final class CastConnection implements Closeable {
         }
     }
 
+    private void beginReadWindow() {
+        long now = monotonicMillis();
+        lastMessageTime = now;
+        lastPingTime = now - HEARTBEAT_INTERVAL_MILLISECONDS;
+    }
+
     private void pingIfDue() throws IOException, JSONException {
         final long now = monotonicMillis();
         if (now - lastPingTime >= HEARTBEAT_INTERVAL_MILLISECONDS) {
-            if (now - lastPingTime > SILENCE_TIMEOUT_MILLISECONDS) {
-                // Nothing was read for a while, such as during the download of a video, so the silence
-                // is counted from this ping.
-                lastMessageTime = now;
-            }
             lastPingTime = now;
             send(RECEIVER_ID, NAMESPACE_HEARTBEAT, new JSONObject().put("type", "PING"));
         }
+    }
+
+    /** Transport liveness is not playback ownership. Verification still checks full identity. */
+    static boolean livenessFrame(CastMessage message, @Nullable String transport, @Nullable String heartbeatType) {
+        if (!forThisSender(message)) return false;
+        String source = message.getSourceId();
+        boolean receiver = RECEIVER_ID.equals(source);
+        boolean app = transport != null && !transport.isEmpty() && transport.equals(source);
+        return switch (message.getNamespace()) {
+            case NAMESPACE_HEARTBEAT -> (receiver || app)
+                    && ("PING".equals(heartbeatType) || "PONG".equals(heartbeatType));
+            case NAMESPACE_CONNECTION -> receiver || app;
+            case NAMESPACE_RECEIVER, CastTransferHint.NAMESPACE -> receiver;
+            case NAMESPACE_MEDIA -> app;
+            default -> false;
+        };
+    }
+
+    static boolean silenceExpired(long now, long lastObservation) {
+        return now - lastObservation >= SILENCE_TIMEOUT_MILLISECONDS;
+    }
+
+    private void checkSilence() throws IOException {
+        if (silenceExpired(monotonicMillis(), lastMessageTime))
+            throw new IOException("Cast device stopped answering");
     }
 
     private void send(@Nullable String destinationId, String namespace, JSONObject payload) throws IOException {
@@ -1404,24 +1434,38 @@ final class CastConnection implements Closeable {
         try {
             bytes = frames.read(input);
         } catch (SocketTimeoutException ex) {
-            if (monotonicMillis() - lastMessageTime > SILENCE_TIMEOUT_MILLISECONDS) {
-                throw new IOException("Cast device stopped answering", ex);
-            }
+            checkSilence();
             return null;
         }
         if (bytes == null) {
-            if (monotonicMillis() - lastMessageTime > SILENCE_TIMEOUT_MILLISECONDS) {
-                throw new IOException("Cast device sent no complete frame");
-            }
+            checkSilence();
             return null;
         }
-        lastMessageTime = monotonicMillis();
         CastMessage message = CastMessage.parseFrom(bytes);
-        if (!forThisSender(message)) return null;
-        if (!NAMESPACE_HEARTBEAT.equals(message.getNamespace())) {
-            return message;
+        if (!forThisSender(message)) {
+            checkSilence();
+            return null;
         }
-        if ("PING".equals(new JSONObject(message.getPayloadUtf8()).optString("type"))) {
+        boolean heartbeat = NAMESPACE_HEARTBEAT.equals(message.getNamespace());
+        String type = null;
+        if (heartbeat) {
+            // Do not answer a heartbeat from an unrelated sender or app transport.
+            String source = message.getSourceId();
+            if (!RECEIVER_ID.equals(source) && !source.equals(transportId)) {
+                checkSilence();
+                return null;
+            }
+            type = new JSONObject(message.getPayloadUtf8()).optString("type");
+        }
+        if (livenessFrame(message, transportId, type)) {
+            lastMessageTime = monotonicMillis();
+        } else {
+            // A stream of unrelated frames must not mask a silent receiver. Return other
+            // directed messages to the existing proof parser (e.g. a candidate media reply).
+            checkSilence();
+        }
+        if (!heartbeat) return message;
+        if ("PING".equals(type)) {
             send(message.getSourceId(), NAMESPACE_HEARTBEAT, new JSONObject().put("type", "PONG"));
         }
         return null;
