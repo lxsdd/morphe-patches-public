@@ -19,6 +19,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -109,6 +110,7 @@ final class CastConnection implements Closeable {
     private static final int METADATA_TYPE_GENERIC = 0;
 
     private static final int CONNECT_TIMEOUT_MILLISECONDS = 10_000;
+    private static final int WRITE_TIMEOUT_MILLISECONDS = 5_000;
     /**
      * The receiver closes the connection if it receives no ping for a while.
      */
@@ -132,6 +134,7 @@ final class CastConnection implements Closeable {
     private static final int ACTIVE_STATUS_QUERY_INTERVAL_MILLISECONDS = 2_000;
     private static final int MAX_MESSAGE_BYTES = 64 * 1024;
 
+    private final Socket rawSocket;
     private final SSLSocket socket;
     // Socket.getLocalAddress() may return a wildcard after close; preserve continuity evidence.
     private final InetAddress localAddress;
@@ -179,30 +182,44 @@ final class CastConnection implements Closeable {
     /** Recovery accepts only the exact TLS peer already used for this cast (continuity pin). */
     CastConnection(InetAddress host, int port, int timeoutMilliseconds, @Nullable byte[] expectedPeer,
                    @Nullable ScheduledExecutorService timeouts, long deadlineNanos) throws IOException {
+        Socket raw = new Socket();
         SSLSocket candidate = null;
         try {
             // The upstream initial connection uses a self-signed certificate. Reattachment must
             // not expand that trust to a new peer, even if discovery advertises the same host.
             SSLContext context = SSLContext.getInstance("TLS");
             context.init(null, new TrustManager[]{new TrustAllManager()}, null);
-            candidate = (SSLSocket) context.getSocketFactory().createSocket();
             if (timeouts != null) {
                 long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0) {
                     throw new IOException("Cast verification deadline elapsed");
                 }
                 verificationDeadline = deadlineNanos;
-                SSLSocket closing = candidate;
-                verificationTimeout = timeouts.schedule(() -> expireVerification(closing),
+                verificationTimeout = timeouts.schedule(() -> expireVerification(raw),
                         remaining, TimeUnit.NANOSECONDS);
             }
-            candidate.connect(new InetSocketAddress(host, port), timeoutMilliseconds);
-            candidate.setSoTimeout(Math.min(timeoutMilliseconds, READ_TIMEOUT_MILLISECONDS));
-            candidate.startHandshake();
+            // A read timeout alone is not an absolute connect/handshake deadline. Closing
+            // the underlying TCP socket also interrupts TLS I/O without taking a TLS lock.
+            candidate = CastIoDeadline.run(raw, timeoutMilliseconds, () -> {
+                raw.connect(new InetSocketAddress(host, port), timeoutMilliseconds);
+                SSLSocket tls = (SSLSocket) context.getSocketFactory()
+                        .createSocket(raw, host.getHostAddress(), port, true);
+                try {
+                    tls.setSoTimeout(timeoutMilliseconds);
+                    tls.startHandshake();
+                    tls.setSoTimeout(Math.min(timeoutMilliseconds, READ_TIMEOUT_MILLISECONDS));
+                    return tls;
+                } catch (IOException | RuntimeException ex) {
+                    CastIoDeadline.abort(raw);
+                    CastIoDeadline.abort(tls);
+                    throw ex;
+                }
+            });
             byte[] certificate = candidate.getSession().getPeerCertificates()[0].getEncoded();
             if (expectedPeer != null && !MessageDigest.isEqual(expectedPeer, certificate)) {
                 throw new CastHandoff.ProofFailure(CastHandoff.Rejection.TLS_PEER_CHANGED);
             }
+            rawSocket = raw;
             socket = candidate;
             localAddress = candidate.getLocalAddress();
             input = new DataInputStream(socket.getInputStream());
@@ -210,17 +227,14 @@ final class CastConnection implements Closeable {
             peerCertificate = certificate;
         } catch (IOException | GeneralSecurityException | RuntimeException ex) {
             cancelVerification();
-            if (candidate != null) {
-                try {
-                    candidate.close();
-                } catch (IOException ignored) { }
-            }
+            CastIoDeadline.abort(raw);
+            if (candidate != null) CastIoDeadline.abort(candidate);
             if (ex instanceof CastHandoff.ProofFailure failure) throw failure;
             throw new IOException("Could not establish Cast connection", ex);
         }
     }
 
-    private void expireVerification(SSLSocket candidate) {
+    private void expireVerification(Socket candidate) {
         synchronized (verificationLock) {
             if (verificationFinished) {
                 return;
@@ -236,7 +250,7 @@ final class CastConnection implements Closeable {
     boolean claimVerification() {
         synchronized (verificationLock) {
             if (verificationTimeout == null || verificationFinished || verificationExpired || closed
-                    || socket.isClosed() || verificationDeadline - System.nanoTime() <= 0) {
+                    || rawSocket.isClosed() || socket.isClosed() || verificationDeadline - System.nanoTime() <= 0) {
                 return false;
             }
             verificationFinished = true;
@@ -1286,7 +1300,7 @@ final class CastConnection implements Closeable {
     }
 
     private boolean beforeDeadline(long deadlineNanos) {
-        return !closed && !socket.isClosed() && !Thread.currentThread().isInterrupted()
+        return !closed && !rawSocket.isClosed() && !socket.isClosed() && !Thread.currentThread().isInterrupted()
                 && deadlineNanos - System.nanoTime() > 0;
     }
 
@@ -1369,9 +1383,14 @@ final class CastConnection implements Closeable {
         synchronized (output) {
             if (closed || (retiring && terminalWriter != Thread.currentThread()))
                 throw new IOException("Cast connection retired");
-            output.writeInt(bytes.length);
-            output.write(bytes);
-            output.flush();
+            // Never replay an uncertain write. A timeout breaks this transport, so the
+            // existing reader/handoff path can independently prove the current media again.
+            CastIoDeadline.run(rawSocket, WRITE_TIMEOUT_MILLISECONDS, () -> {
+                output.writeInt(bytes.length);
+                output.write(bytes);
+                output.flush();
+                return null;
+            });
         }
     }
 
@@ -1413,6 +1432,7 @@ final class CastConnection implements Closeable {
         closed = true;
         commandsSuspended = true;
         cancelVerification();
+        CastIoDeadline.abort(rawSocket);
         try {
             socket.close();
         } catch (IOException ex) {
